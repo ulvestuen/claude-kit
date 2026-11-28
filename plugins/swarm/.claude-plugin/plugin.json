@@ -1,0 +1,8 @@
+{
+  "name": "swarm",
+  "version": "1.0.0",
+  "description": "/swarm <goal>: this session coordinates headless Claude Code, Codex, Antigravity CLI, and Pi workers on a shared @mention board, with a local web UI",
+  "mcpServers": {
+    "swarm": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/mcp.ts"] }
+  }
+}

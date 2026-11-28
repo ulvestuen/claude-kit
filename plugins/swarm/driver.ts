@@ -3,22 +3,11 @@
 // with "cancelled" so a worker can never block on a UI nobody sees, and reports every session event. See docs/rpc.md.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 export interface PiCommand {
   command: string;
   args: string[];
-}
-
-/** How to start Pi from inside Pi: the running CLI script under the same runtime, else `pi` on PATH. */
-export function piInvocation(argv = process.argv, execPath = process.execPath): PiCommand {
-  const script = argv[1];
-  const virtual = script && (script.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script));
-  if (script && !virtual && existsSync(script)) return { command: execPath, args: [script] };
-  if (!/^(node|bun)(\.exe)?$/i.test(basename(execPath))) return { command: execPath, args: [] };
-  return { command: "pi", args: [] };
 }
 
 /** Splits a byte stream into LF-terminated records, dropping an optional CR. Unicode separators stay inside records. */

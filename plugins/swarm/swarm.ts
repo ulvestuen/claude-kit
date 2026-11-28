@@ -1,5 +1,5 @@
-// One running swarm: store + router + headless workers + worktrees + local server. Independent of ExtensionAPI so it can be
-// driven by tests with a fake `pi` and a temporary git repository. index.ts adapts it to Pi commands and tools.
+// One running swarm: store + router + headless workers + worktrees + local server. Independent of Claude Code so it can be
+// driven by tests with fake CLIs and a temporary git repository. coordinator.ts adapts it to MCP tools.
 
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -10,7 +10,7 @@ import { antigravityWorker } from "./antigravity.ts";
 import type { PiCommand } from "./driver.ts";
 import { nativeInvocation, nativeWorker } from "./native.ts";
 import { COORDINATOR, HUMAN, Router, validName, type AgentHandle, type SwarmEvent } from "./router.ts";
-import { startServer, type SwarmServer } from "./server.ts";
+import { startServer, type CoordinatorWakes, type SwarmServer } from "./server.ts";
 import { KINDS, Mutex, SwarmStore, type BoardMessage, type Kind, type Member, type Workspace } from "./store.ts";
 import { HARNESSES, piWorker, type Harness, type TranscriptEvent, type WorkerAdapter } from "./worker.ts";
 import { addWorktree, baseRef, describeStatus, excludeDir, removeWorktree, repoRoot, worktreeStatus, type Git, git as realGit, type WorktreeStatus } from "./worktree.ts";
@@ -19,7 +19,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const WORKER_EXTENSION = join(HERE, "worker-ext.ts");
 const UI_FILE = join(HERE, "ui.html");
 /** Environment that must not leak from the coordinator into workers. */
-const UNSET_ENV = ["PI_SESSION_FILE", "PI_SESSION_ID"];
+const UNSET_ENV = ["PI_SESSION_FILE", "PI_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SSE_PORT"];
 
 export interface SwarmLimits {
   maxActive: number;
@@ -35,6 +35,8 @@ export interface SwarmOptions extends Partial<SwarmLimits> {
   pi: PiCommand;
   coordinator: AgentHandle;
   coordinatorModel?: string;
+  /** Lets the coordinator's monitor stream its wakes from the local server. */
+  coordinatorWakes?: CoordinatorWakes;
   validatePiEffort?: (model: string, effort: string) => void;
   port?: number;
   id?: string;
@@ -104,10 +106,10 @@ export function workerRules(goal: string, member: Pick<Member, "name" | "workspa
       : `Your workspace is the shared main checkout at ${member.cwd}. Other members may be working there too: stay inside your track, and prefer reading and verifying over editing files outside it.`;
   return [
     `<swarm-worker>`,
-    `You are @${member.name}, a worker in a Pi swarm run by @coordinator. Swarm goal: ${goal}`,
+    `You are @${member.name}, a worker in a swarm run by @coordinator. Swarm goal: ${goal}`,
     `- Your assignment is the board message addressed to @${member.name} with kind "brief". Do only that track.`,
     `- ${where}`,
-    `- The shared board is how members talk. Use board_post${member.harness && member.harness !== "pi" ? " (on the swarm_board MCP server)" : ""} and @mention whoever must act next: a peer (for example @verifier) to hand work over, or @coordinator when your track is done (kind "result") or blocked (kind "question").`,
+    `- The shared board is how members talk. Use board_post${member.harness !== "pi" ? " (on the swarm_board MCP server)" : ""} and @mention whoever must act next: a peer (for example @verifier) to hand work over, or @coordinator when your track is done (kind "result") or blocked (kind "question").`,
     `- You are woken only when someone mentions you; the board messages you have not seen arrive as your next prompt. Ending your turn is how you wait. Never poll, sleep, or loop while waiting.`,
     `- Messages from @human come from the person running the swarm and take priority.`,
     `</swarm-worker>`,
@@ -149,10 +151,10 @@ export class Swarm {
     const root = top ?? resolve(options.cwd);
     if (top) await excludeDir(top, ".swarm/", run);
     const swarm = new Swarm(options, root, Boolean(top), top ? await baseRef(top, run) : undefined);
-    await swarm.store.upsertMember(COORDINATOR, { state: "working", workspace: "coordinator", cwd: root, harness: "pi", model: options.coordinatorModel });
+    await swarm.store.upsertMember(COORDINATOR, { state: "working", workspace: "coordinator", cwd: root, harness: "claude", model: options.coordinatorModel });
     swarm.router.attach(COORDINATOR, options.coordinator);
     try {
-      swarm.server = await startServer(swarm.serverApi(), { token: swarm.uiToken, port: options.port });
+      swarm.server = await startServer(swarm.serverApi(), { token: swarm.uiToken, port: options.port, coordinatorWakes: options.coordinatorWakes });
     } catch (error) {
       await swarm.store.close();
       throw error;
@@ -191,7 +193,7 @@ export class Swarm {
     if (existing) throw new Error(`@${name} was killed in this swarm; choose a new name.`);
     if (this.liveMembers().length >= this.limits.maxWorkers) throw new Error(`Worker limit reached (${this.limits.maxWorkers}). Kill a finished worker first.`);
     if (!input.brief.trim()) throw new Error("brief is required");
-    const harness = input.harness ?? "pi";
+    const harness = input.harness ?? "claude";
     if (!HARNESSES.includes(harness)) throw new Error(`Unsupported harness ${harness}. Choose ${HARNESSES.join(", ")}.`);
     const requestedModel = input.model?.trim() || undefined;
     const effort = input.effort?.trim() || undefined;
@@ -199,8 +201,7 @@ export class Swarm {
     if (harness === "pi" && effort) {
       if (requestedModel?.includes(":")) throw new Error("Choose Pi effort separately or use the legacy model:effort syntax, not both.");
       model = model?.replace(/:[a-z]+$/, "");
-      if (!model || !this.options.validatePiEffort) throw new Error("Explicit Pi effort requires a model in the coordinator's model registry.");
-      this.options.validatePiEffort(model, effort);
+      if (model) this.options.validatePiEffort?.(model, effort);
     }
     const workspace: Workspace = input.workspace ?? "inherit";
     let cwd = this.root;

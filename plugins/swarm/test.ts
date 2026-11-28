@@ -1,6 +1,6 @@
 import { after, describe, it } from "node:test";
 import * as assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { formatUnread, parseMentions, Router, validName, type AgentHandle } from
 import { startServer, type ServerApi } from "./server.ts";
 import { Mutex, readJsonl, SwarmStore } from "./store.ts";
 import { parseSwarmArgs, Swarm } from "./swarm.ts";
+import { Coordinator, discoveryFile, INSTRUCTIONS, WakeOutbox } from "./coordinator.ts";
 import { addWorktree, excludeDir, removeWorktree, worktreeStatus } from "./worktree.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -548,7 +549,7 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
       assert.match(swarm.url, /^http:\/\/127\.0\.0\.1:\d+\/\?t=/);
       assert.ok(existsSync(join(swarm.store.dir, "roster.json")));
       // The /swarm turn itself is the coordinator's first run; it settles after spawning workers.
-      const builder = await swarm.add({ name: "builder", brief: "implement the parser", workspace: "worktree" });
+      const builder = await swarm.add({ name: "builder", brief: "implement the parser", workspace: "worktree", harness: "pi" });
       assert.equal(builder.member.branch, `swarm/${swarm.id}/builder`);
       assert.equal(builder.brief.kind, "brief");
       await swarm.add({ name: "verifier", brief: "wait until @builder hands over, then check", harness: "pi", model: "fixture/review-model", effort: "low" });
@@ -590,7 +591,7 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
       g(wt, "commit", "-q", "-m", "parser");
       const kept = await swarm.kill("builder");
       assert.deepEqual([kept.removed, kept.worktree!.unmergedCommits, kept.member.state], [false, 1, "killed"]);
-      await assert.rejects(swarm.add({ name: "builder", brief: "again" }), /killed/);
+      await assert.rejects(swarm.add({ name: "builder", brief: "again", harness: "pi" }), /killed/);
       // After merging, a second kill cleans up.
       g(root, "merge", "-q", "--no-edit", `swarm/${swarm.id}/builder`);
       const cleaned = await swarm.kill("builder");
@@ -598,7 +599,7 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
       assert.ok(!existsSync(wt));
 
       // A second, unmerged worktree is reported (and kept) by stop.
-      const docs = await swarm.add({ name: "docs", brief: "write docs", workspace: "worktree" });
+      const docs = await swarm.add({ name: "docs", brief: "write docs", workspace: "worktree", harness: "pi" });
       writeFileSync(join(docs.member.cwd, "draft.md"), "wip\n");
       await until(() => swarm.store.member("docs")!.state === "waiting", "docs settles");
       const report = await swarm.stop();
@@ -628,7 +629,7 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
     const swarm = await Swarm.start({ goal: "g", cwd: root, pi: { command: process.execPath, args: [join(HERE, "fake-pi.mjs")] }, coordinator });
     try {
       await swarm.router.settled("coordinator");
-      await swarm.add({ name: "flaky", brief: "crash now" });
+      await swarm.add({ name: "flaky", brief: "crash now", harness: "pi" });
       await until(() => coordinator.wakes.some((w) => /@flaky stopped unexpectedly: exit 3/.test(w)), "crash report");
       assert.equal(swarm.store.member("flaky")!.state, "stopped");
       await swarm.post("human", "@flaky are you back?");
@@ -642,5 +643,120 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
       delete process.env.FAKE_PI_SCRIPT;
       delete process.env.FAKE_PI_LOG;
     }
+  });
+});
+
+describe("Claude Code coordinator", { skip: process.platform === "win32" }, () => {
+  function collect(child: import("node:child_process").ChildProcess) {
+    let out = "";
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => { out += chunk; });
+    return () => out;
+  }
+
+  it("holds wakes until the monitor connects, then the monitor prints each wake as one write", async (t) => {
+    const outbox = new WakeOutbox();
+    outbox.push("first\nsecond line");
+    assert.equal(outbox.pending, 1);
+    const seen: string[] = [];
+    const off = outbox.subscribe((text) => seen.push(text));
+    outbox.push("third");
+    off();
+    outbox.push("held");
+    assert.deepEqual([seen, outbox.connected, outbox.pending], [["first\nsecond line", "third"], false, 1]);
+    assert.ok(INSTRUCTIONS.length < 4096);
+  });
+
+  it("runs /swarm through MCP tools with a fake Claude worker and wakes the coordinator through the real monitor", async (t) => {
+    const cwd = gitRepo();
+    const dataDir = tmp("swarm-data-");
+    const script = join(cwd, ".git", "rules.json");
+    writeFileSync(script, JSON.stringify({ builder: [{ when: "implement", post: "@coordinator implemented and committed" }] }));
+    const env = { SWARM_CLAUDE_BIN: join(HERE, "fake-native.mjs"), FAKE_NATIVE_SCRIPT: script, FAKE_NATIVE_LOG: join(cwd, ".git", "native.log") };
+    const previous = new Map(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    const opened: string[] = [];
+    const coordinator = new Coordinator({ cwd, dataDir, sessionId: "session-1", openUrl: (url) => opened.push(url) });
+    const monitor = spawn(process.execPath, [join(HERE, "monitor.ts"), dataDir], { env: { ...process.env, CLAUDE_CODE_SESSION_ID: "session-1" }, stdio: ["ignore", "pipe", "inherit"] });
+    const output = collect(monitor);
+    t.after(async () => {
+      monitor.kill();
+      await coordinator.teardown(false);
+      for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value;
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    assert.match((await coordinator.call("swarm_status")).text, /No swarm is running/);
+    assert.match((await coordinator.call("swarm_command", { args: "" })).text, /\/swarm ui/);
+    const bad = await coordinator.call("swarm_command", { args: "goal --max-active 0" });
+    assert.equal(bad.isError, true);
+
+    const started = await coordinator.call("swarm_command", { args: "Build the parser and report to @coordinator --max-active 2" });
+    assert.equal(started.isError, undefined, started.text);
+    assert.match(started.text, /You are @coordinator of swarm .*Goal: Build the parser/);
+    assert.match(started.text, /At most 2 workers run at once/);
+    const swarm = coordinator.swarm!;
+    assert.equal(swarm.store.member("coordinator")?.harness, "claude");
+    const discovery = JSON.parse(readFileSync(discoveryFile(dataDir, "session-1"), "utf8"));
+    assert.equal(discovery.swarmId, swarm.id);
+    assert.notEqual(discovery.token, swarm.uiToken);
+    assert.match((await coordinator.call("swarm_command", { args: "again" })).text, /already open/);
+
+    await until(() => coordinator.outbox!.connected, "monitor connects");
+    assert.match((await coordinator.call("swarm_status")).text, /swarm monitor connected/);
+    const added = await coordinator.call("swarm_add", { name: "builder", brief: "implement the parser", workspace: "worktree" });
+    assert.match(added.text, /Added @builder \(claude, \w+\) in worktree .* on swarm\/.*\/builder/);
+    await until(() => output().includes("implemented and committed"), "coordinator wake via monitor");
+    assert.doesNotMatch(output(), /Swarm \S+ started\./);
+    assert.match(output(), /since your last turn \(#3–#3\)/);
+    assert.match(output(), new RegExp(`^\\[swarm ${swarm.id}\\] Board messages for you as @coordinator[^\\n]*\\n\\[swarm board\\] @coordinator`));
+    await until(() => swarm.store.member("builder")?.state === "waiting", "builder settles");
+    assert.equal(swarm.store.member("coordinator")?.state, "waiting");
+
+    // The coordinator posts as itself; a mention wakes the worker again in its saved native session.
+    assert.match((await coordinator.call("board_post", { body: "@builder implement the tests too" })).text, /mentioning @builder/);
+    await until(() => swarm.store.member("builder")?.wakes === 2 && swarm.store.member("builder")?.state === "waiting", "second builder turn");
+    const read = await coordinator.call("board_read", { limit: 2 });
+    assert.match(read.text, /^Roster: @coordinator waiting, @builder waiting/);
+    assert.match((await coordinator.call("swarm_command", { args: "ui" })).text, /UI: http:\/\/127\.0\.0\.1/);
+    assert.deepEqual(opened, [swarm.url]);
+    assert.match((await coordinator.call("swarm_command", { args: "status" })).text, /@builder\s+waiting\s+claude worktree/);
+
+    // A wrong token cannot read the coordinator's wakes.
+    const port = swarm.server!.port;
+    assert.equal((await http(port, "/api/coordinator/wakes", { headers: { host: `127.0.0.1:${port}`, "x-swarm-token": swarm.uiToken } })).status, 401);
+
+    const stopped = await coordinator.call("swarm_command", { args: "stop" });
+    assert.match(stopped.text, /Swarm stopped[\s\S]*Worktrees kept|Swarm stopped[\s\S]*Removed merged worktrees/);
+    assert.ok(!existsSync(discoveryFile(dataDir, "session-1")));
+    assert.match((await coordinator.call("board_read")).text, /No swarm is running/);
+  });
+
+  it("speaks MCP over stdio and exposes nothing inside a worker", async () => {
+    const rpc = async (env: NodeJS.ProcessEnv, requests: object[]) => {
+      const child = spawn(process.execPath, [join(HERE, "mcp.ts")], { cwd: tmp(), env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+      const output = collect(child);
+      for (const r of requests) child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...r }) + "\n");
+      await until(() => output().split("\n").filter(Boolean).length >= requests.filter((r: any) => r.id !== undefined).length, "MCP responses");
+      child.stdin!.end();
+      await new Promise((resolve) => child.once("exit", resolve));
+      return output().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    };
+    const requests = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } },
+      { method: "notifications/initialized" },
+      { id: 2, method: "tools/list" },
+      { id: 3, method: "tools/call", params: { name: "swarm_command", arguments: { args: "help" } } },
+    ];
+    const [init, list, help] = await rpc({ SWARM_ROLE: "" }, requests);
+    assert.equal(init.result.protocolVersion, "2025-06-18");
+    assert.match(init.result.instructions, /swarm board/);
+    assert.deepEqual(list.result.tools.map((x: any) => x.name), ["swarm_command", "swarm_add", "swarm_status", "swarm_kill", "board_post", "board_read"]);
+    assert.match(help.result.content[0].text, /\/swarm stop/);
+    const [workerInit, workerList, workerCall] = await rpc({ SWARM_ROLE: "worker" }, requests);
+    assert.equal(workerInit.result.instructions, undefined);
+    assert.deepEqual(workerList.result.tools, []);
+    assert.equal(workerCall.result.isError, true);
   });
 });

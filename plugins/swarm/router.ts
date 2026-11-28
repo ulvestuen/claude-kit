@@ -44,6 +44,11 @@ export type SwarmEvent =
   | { type: "roster"; members: Member[] }
   | { type: "transcript"; name: string; record: unknown };
 
+export function formatMessages(messages: BoardMessage[]): string {
+  if (!messages.length) return "(no messages)";
+  return messages.map((m) => `--- #${m.id} ${m.ts} @${m.from} [${m.kind}]\n${m.body}`).join("\n\n");
+}
+
 export function formatUnread(name: string, messages: BoardMessage[], maxChars = 60_000): string {
   const header = (m: BoardMessage) => `--- #${m.id} ${m.ts} @${m.from}${m.mentions.length ? " → " + m.mentions.map((x) => "@" + x).join(" ") : ""} [${m.kind}]`;
   const blocks = messages.map((m) => `${header(m)}\n${m.body}`);

@@ -20,7 +20,8 @@ export function validateNativeModel(harness: NativeHarness, model?: string, effo
   }
 }
 
-export function nativeInvocation(harness: NativeHarness | "agy", cwd: string): PiCommand {
+/** The CLI for a harness: `SWARM_<HARNESS>_BIN` (a path, or a .js/.mjs script run with node), else the name on PATH. */
+export function nativeInvocation(harness: NativeHarness | "agy" | "pi", cwd: string): PiCommand {
   const value = process.env[`SWARM_${harness.toUpperCase()}_BIN`] ?? harness;
   const command = value.includes("/") ? resolve(cwd, value) : value;
   return /\.(?:[cm]?js)$/i.test(command) ? { command: "node", args: [resolve(cwd, command)] } : { command, args: [] };

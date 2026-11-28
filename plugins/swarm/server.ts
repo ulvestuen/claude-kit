@@ -17,6 +17,13 @@ export interface ServerApi {
   subscribe(listener: (type: string, data: unknown) => void): () => void;
 }
 
+/** The coordinator's wake stream: its monitor process reads queued wakes over SSE with this token. */
+export interface CoordinatorWakes {
+  token: string;
+  /** Called with each wake text; returns an unsubscribe function. Queued wakes are flushed on subscribe. */
+  subscribe(listener: (text: string) => void): () => void;
+}
+
 export interface SwarmServer {
   url: string;
   port: number;
@@ -91,7 +98,7 @@ function readBody(req: IncomingMessage): Promise<any> {
   });
 }
 
-export function startServer(api: ServerApi, options: { token: string; port?: number; host?: string }): Promise<SwarmServer> {
+export function startServer(api: ServerApi, options: { token: string; port?: number; host?: string; coordinatorWakes?: CoordinatorWakes }): Promise<SwarmServer> {
   const host = options.host ?? "127.0.0.1";
   const sockets = new Set<import("node:net").Socket>();
   const streams = new Set<ServerResponse>();
@@ -128,6 +135,24 @@ export function startServer(api: ServerApi, options: { token: string; port?: num
         }
         if (req.method === "GET" && path === "/api/worker/board") return send(res, 200, await api.workerRead(name, url.searchParams));
         return send(res, 404, { error: "not found" });
+      }
+
+      // The coordinator's monitor: a separate per-swarm token, never the UI token or a worker token.
+      if (path === "/api/coordinator/wakes") {
+        const wakes = options.coordinatorWakes;
+        if (!wakes || String(req.headers["x-swarm-token"] ?? "") !== wakes.token) return send(res, 401, { error: "unknown coordinator token" });
+        if (req.method !== "GET") return send(res, 405, { error: "GET only" });
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+        res.write(": connected\n\n");
+        const unsubscribe = wakes.subscribe((text) => res.write(`event: wake\ndata: ${JSON.stringify(text)}\n\n`));
+        const heartbeat = setInterval(() => res.write(": ping\n\n"), HEARTBEAT_MS);
+        streams.add(res);
+        req.on("close", () => {
+          clearInterval(heartbeat);
+          unsubscribe();
+          streams.delete(res);
+        });
+        return;
       }
 
       if (token !== options.token) return send(res, 401, { error: "missing or wrong token; open the URL printed by /swarm" });

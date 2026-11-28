@@ -6,6 +6,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
+import { formatMessages } from "./router.ts";
+
 const KINDS = ["message", "result", "question"] as const;
 
 async function call(path: string, init: RequestInit = {}): Promise<any> {
@@ -16,11 +18,6 @@ async function call(path: string, init: RequestInit = {}): Promise<any> {
   const data: any = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`);
   return data;
-}
-
-export function formatMessages(messages: any[]): string {
-  if (!messages.length) return "(no messages)";
-  return messages.map((m) => `--- #${m.id} ${m.ts} @${m.from} [${m.kind}]\n${m.body}`).join("\n\n");
 }
 
 export default function swarmWorker(pi: ExtensionAPI) {

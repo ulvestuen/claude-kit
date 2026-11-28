@@ -161,7 +161,7 @@ function markdown(src) {
 }
 const time = (ts) => { const d = new Date(ts); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); };
 const senderClass = (from) => (["human", "system", "coordinator"].includes(from) ? from : "");
-const harnessLabel = (harness) => ({ pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity CLI" })[harness || "pi"];
+const harnessLabel = (harness) => ({ pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity CLI" })[harness || "claude"];
 
 // ---- roster ----
 function renderRoster() {
