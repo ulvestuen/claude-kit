@@ -1,0 +1,17 @@
+{
+  "name": "claude-kit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Claude Code plugins ported from pi-kit",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test plugins/swarm/test.ts",
+    "typecheck": "tsc -p plugins/swarm",
+    "verify": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^6.0.3"
+  }
+}

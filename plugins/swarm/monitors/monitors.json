@@ -1,0 +1,7 @@
+[
+  {
+    "name": "swarm-board",
+    "command": "node \"${CLAUDE_PLUGIN_ROOT}/monitor.ts\" \"${CLAUDE_PLUGIN_DATA}\"",
+    "description": "swarm board"
+  }
+]

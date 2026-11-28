@@ -1,0 +1,12 @@
+{
+  "name": "claude-kit",
+  "owner": { "name": "ulvestuen" },
+  "description": "Claude Code plugins ported from pi-kit",
+  "plugins": [
+    {
+      "name": "swarm",
+      "source": "./plugins/swarm",
+      "description": "/swarm <goal>: coordinate headless Claude Code, Codex, Antigravity CLI, and Pi workers on a shared @mention board with a local web UI"
+    }
+  ]
+}
