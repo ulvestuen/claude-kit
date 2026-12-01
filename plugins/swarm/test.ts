@@ -411,6 +411,20 @@ describe("native swarm", { skip: process.platform === "win32" }, () => {
     assert.ok(launches.every((e) => !e.hasTokenInInput && !e.args.some((a: string) => /--last|--continue/.test(a))));
   });
 
+  it("passes explicit Codex effort for GPT-6.1 Terra and GPT-6.2 Sol", async (t) => {
+    const { swarm, entries } = await setup(t);
+    const codex = { harness: "codex", brief: "Check the README" } as const;
+    for (const [name, model, effort] of [["terra", "gpt-6.1-terra", "low"], ["sol", "gpt-6.2-sol", "xhigh"]]) {
+      await swarm.add({ ...codex, name, model, effort });
+      await until(() => swarm.store.member(name)?.state === "waiting", `${model} first turn`);
+      const args: string[] = entries().find((e) => e.event === "launch" && e.name === name)?.args ?? [];
+      assert.ok(args.some((arg, i) => arg === "--model" && args[i + 1] === model), `Codex received model ${model}`);
+      assert.ok(args.some((arg, i) => arg === "-c" && args[i + 1] === `model_reasoning_effort="${effort}"`), `Codex received effort ${effort}`);
+    }
+    await assert.rejects(swarm.add({ ...codex, name: "bad-level", model: "gpt-6.2-sol", effort: "max" }), /cannot use codex effort max/);
+    await assert.rejects(swarm.add({ ...codex, name: "bad-model", model: "gpt-6.1-terra-healthcare", effort: "low" }), /cannot use codex effort low/);
+  });
+
   it("auto-approves ACP requests without dashboard input and stops a busy native process", async (t) => {
     const { swarm, entries } = await setup(t);
     const { member } = await swarm.add({ name: "agy", harness: "agy", workspace: "worktree", brief: "Check the README", model: "gemini-test", effort: "high" });

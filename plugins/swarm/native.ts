@@ -14,7 +14,7 @@ export function validateNativeModel(harness: NativeHarness, model?: string, effo
   const levels = harness === "claude"
     ? /^claude-(?:opus|sonnet)-4-6$/.test(model ?? "") ? ["low", "medium", "high", "max"]
       : /^claude-(?:opus-(?:4-[78]|5(?:-5)?)|sonnet-5(?:-5)?|haiku-5-5|fable-5(?:-[12])?)$/.test(model ?? "") ? [...COMMON_EFFORTS, "max"] : []
-    : /^(?:gpt-6\.1-sol|gpt-5\.4(?:-mini)?)$/.test(model ?? "") ? COMMON_EFFORTS : [];
+    : /^(?:gpt-6\.1-(?:sol|terra)|gpt-6\.2-sol|gpt-5\.4(?:-mini)?)$/.test(model ?? "") ? COMMON_EFFORTS : [];
   if (!levels.includes(effort)) {
     throw new Error(`Swarm cannot use ${harness} effort ${effort} with ${model ?? "the CLI default model"}.${levels.length ? ` Supported: ${levels.join(", ")}.` : " Pick a supported explicit model ID or omit effort."}`);
   }
