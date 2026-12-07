@@ -19,18 +19,18 @@ coordinator (this Claude Code session)     .swarm/<id>/board.jsonl   append-only
 
 ## Install
 
+Not published; install it from a local clone of claude-kit. See
+[Install locally](../../README.md#install-locally) in the repository README.
+In short:
+
+```sh
+claude plugin marketplace add ~/Code/ulvestuen/claude-kit
+claude plugin install swarm@claude-kit
+```
+
 Requires Node.js 22.18 or later on `PATH` (the plugin runs its TypeScript
 directly, with no build step or dependencies) and an interactive Claude Code
 session (plugin monitors do not run under `claude -p`).
-
-```text
-/plugin marketplace add ulvestuen/claude-kit
-/plugin install swarm@claude-kit
-```
-
-To skip the permission prompt for each coordinator tool call, allow
-`mcp__plugin_swarm_swarm__*` in your settings. To try a local checkout without
-installing, run `claude --plugin-dir plugins/swarm`.
 
 ## Commands
 
