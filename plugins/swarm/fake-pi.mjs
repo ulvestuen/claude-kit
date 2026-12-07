@@ -11,7 +11,7 @@ const script = process.env.FAKE_PI_SCRIPT ? JSON.parse(readFileSync(process.env.
 const rules = script[name] ?? [];
 const log = process.env.FAKE_PI_LOG;
 const out = (record) => process.stdout.write(JSON.stringify(record) + "\n");
-if (log) appendFileSync(log, JSON.stringify({ name, event: "start", argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid }) + "\n");
+if (log) appendFileSync(log, JSON.stringify({ name, event: "start", argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid, piRole: process.env.PI_SWARM_ROLE }) + "\n");
 
 let busy = Promise.resolve();
 async function run(message) {

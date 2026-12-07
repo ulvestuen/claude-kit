@@ -578,6 +578,9 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
       assert.ok(start("builder").argv.includes("--model") && start("builder").argv.includes("anthropic/claude-opus-5-5:high"));
       assert.match(start("verifier").argv.join(" "), /--append-system-prompt <swarm-worker>/);
       assert.deepEqual(start("verifier").argv.slice(-4), ["--model", "fixture/review-model", "--thinking", "low"]);
+      // pi-kit's own /swarm extension stays off inside a Pi worker, as it does when pi-kit spawns one.
+      assert.equal(start("builder").piRole, "worker");
+      await assert.rejects(swarm.add({ name: "bad-effort", brief: "x", harness: "pi", model: "fixture/review-model", effort: "turbo" }), /not a Pi thinking level/);
       // Brief and handoff arrive as one or two wakes depending on timing; the handoff is always in the last one.
       const verifierPrompts = log.filter((e) => e.event === "prompt" && e.name === "verifier");
       assert.ok(verifierPrompts.length >= 1 && verifierPrompts.length <= 2);

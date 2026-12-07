@@ -1,6 +1,6 @@
 // The @mention router. Members never poll: a post that mentions a `waiting` or `stopped` member wakes it with every
 // board message it has not seen; a mention of a `working` member is remembered and delivered when its turn settles,
-// never mid-tool-call. Active workers are capped; extra wakes wait in FIFO order. See a3/swarm.md.
+// never mid-tool-call. Active workers are capped; extra wakes wait in FIFO order. See README.md.
 
 import { EventEmitter } from "node:events";
 import { Mutex, type BoardMessage, type Kind, type Member, type SwarmStore } from "./store.ts";

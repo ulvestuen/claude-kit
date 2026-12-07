@@ -1,6 +1,6 @@
 // Swarm state on disk: .swarm/<id>/{board.jsonl, roster.json, workers/<name>.jsonl}. The coordinator process is the
 // only writer; every write goes through one promise-queue mutex so concurrent tool calls and HTTP posts never
-// interleave lines or race on roster.json. See a3/swarm.md.
+// interleave lines or race on roster.json. See README.md.
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

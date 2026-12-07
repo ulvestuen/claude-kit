@@ -19,6 +19,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const WORKER_EXTENSION = join(HERE, "worker-ext.ts");
 const UI_FILE = join(HERE, "ui.html");
 /** Environment that must not leak from the coordinator into workers. */
+/** `pi --thinking` levels. */
+const PI_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const UNSET_ENV = ["PI_SESSION_FILE", "PI_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SSE_PORT"];
 
 export interface SwarmLimits {
@@ -201,6 +203,8 @@ export class Swarm {
     if (harness === "pi" && effort) {
       if (requestedModel?.includes(":")) throw new Error("Choose Pi effort separately or use the legacy model:effort syntax, not both.");
       model = model?.replace(/:[a-z]+$/, "");
+      // No Pi model registry here: reject levels Pi does not know, and check the model when a validator is supplied.
+      if (!PI_EFFORTS.includes(effort)) throw new Error(`Pi effort ${effort} is not a Pi thinking level. Choose ${PI_EFFORTS.join(", ")}.`);
       if (model) this.options.validatePiEffort?.(model, effort);
     }
     const workspace: Workspace = input.workspace ?? "inherit";
@@ -343,8 +347,9 @@ export class Swarm {
       ...(model ? ["--model", model] : []),
       ...(effort ? ["--thinking", effort] : []),
     ];
+    // A Pi worker loads the user's Pi extensions too; PI_SWARM_ROLE keeps pi-kit's own /swarm from nesting a swarm there.
     return piWorker({
-      name, cwd, pi: this.options.pi, args, unset: UNSET_ENV, env, onRecord,
+      name, cwd, pi: this.options.pi, args, unset: UNSET_ENV, env: { ...env, PI_SWARM_ROLE: "worker" }, onRecord,
       onIdleExit: (reason) => {
         if (this.stopping || !this.tokens.has(token)) return;
         reason = this.redact(reason);

@@ -77,7 +77,9 @@ override variable. Example:
 
 Pass native model IDs and effort in your request, or omit them to use each
 CLI's defaults. Pi uses the given `provider/model` (or the legacy
-`provider/model:thinking` form), else Pi's own default.
+`provider/model:thinking` form), else Pi's own default. Pi `effort` must be a
+Pi thinking level (`off` … `max`); Claude Code has no Pi model registry, so
+Pi checks the model/effort pair itself when the worker starts.
 
 Claude Code, Codex, and Antigravity workers run headlessly in their native
 permission bypass modes, and Swarm also answers any approval requests
