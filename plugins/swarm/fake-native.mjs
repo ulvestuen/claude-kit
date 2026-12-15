@@ -70,6 +70,14 @@ if (rule.linger) {
   setInterval(() => {}, 1000);
 } else {
   if (rule.delayMs) await new Promise((r) => setTimeout(r, rule.delayMs));
+  if (rule.orphan) {
+    // A helper that outlives this CLI without holding its pipes: Swarm must stop it when the turn ends. On POSIX it stays
+    // in the CLI's process group. On Windows, Node kills its non-detached children when it exits (libuv job object), so a
+    // helper that survives is a detached one.
+    const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: process.platform === "win32" });
+    helper.unref();
+    log({ event: "orphan", helperPid: helper.pid });
+  }
   if (rule.writePath) writeFileSync(rule.writePath, rule.writeText);
   if (rule.readPath) log({ event: "file", path: rule.readPath, text: readFileSync(rule.readPath, "utf8") });
   if (rule.fail === "malformed") process.stdout.write("{not json!}\n");

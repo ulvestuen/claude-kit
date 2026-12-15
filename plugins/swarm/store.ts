@@ -69,6 +69,19 @@ export function readJsonl<T>(file: string): T[] {
   return out;
 }
 
+/** rename() over an existing file. On Windows it fails while another process (a reader, an indexer, antivirus) has the
+ * target open; retry briefly before giving up. */
+function replaceFile(from: string, to: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return renameSync(from, to);
+    } catch (error: any) {
+      if (process.platform !== "win32" || attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
+    }
+  }
+}
+
 export class SwarmStore {
   readonly dir: string;
   readonly boardFile: string;
@@ -166,6 +179,6 @@ export class SwarmStore {
   private writeRosterNow() {
     const tmp = `${this.rosterFile}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.roster, null, 2) + "\n");
-    renameSync(tmp, this.rosterFile);
+    replaceFile(tmp, this.rosterFile);
   }
 }

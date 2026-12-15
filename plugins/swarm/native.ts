@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import type { ChildProcess } from "node:child_process";
 import { LineSplitter, type PiCommand } from "./driver.ts";
-import { DEFAULT_TURN_TIMEOUT_MS, failed, probe, requireNativePlatform, type TranscriptEvent, type TurnResult, type WorkerAdapter } from "./worker.ts";
+import { IS_WINDOWS, reapTree, resolveCli, spawnCli, stopTree, TREE_SPAWN } from "./platform.ts";
+import { DEFAULT_TURN_TIMEOUT_MS, failed, probe, type TranscriptEvent, type TurnResult, type WorkerAdapter } from "./worker.ts";
 
 type NativeHarness = "claude" | "codex";
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -20,11 +20,10 @@ export function validateNativeModel(harness: NativeHarness, model?: string, effo
   }
 }
 
-/** The CLI for a harness: `SWARM_<HARNESS>_BIN` (a path, or a .js/.mjs script run with node), else the name on PATH. */
+/** The CLI for a harness: `SWARM_<HARNESS>_BIN` (a path, or a .js/.mjs script run with node), else the name on PATH.
+ * On Windows this also finds `<name>.exe` or an npm `<name>.cmd` shim (see platform.ts). */
 export function nativeInvocation(harness: NativeHarness | "agy" | "pi", cwd: string): PiCommand {
-  const value = process.env[`SWARM_${harness.toUpperCase()}_BIN`] ?? harness;
-  const command = value.includes("/") ? resolve(cwd, value) : value;
-  return /\.(?:[cm]?js)$/i.test(command) ? { command: "node", args: [resolve(cwd, command)] } : { command, args: [] };
+  return resolveCli(process.env[`SWARM_${harness.toUpperCase()}_BIN`] || harness, { cwd });
 }
 
 interface NativeOptions {
@@ -76,7 +75,6 @@ export function nativeWorker(options: NativeOptions): WorkerAdapter {
 
   return {
     async preflight() {
-      requireNativePlatform(harness);
       validateNativeModel(harness, model, options.effort);
       const helpArgs = harness === "claude" ? ["--help"] : ["exec", "--help"];
       const required = harness === "claude"
@@ -90,20 +88,25 @@ export function nativeWorker(options: NativeOptions): WorkerAdapter {
       if (stopped) return { type: "cancelled" };
       const previous = session;
       const args = launchArgs(options, previous);
-      const child = spawn(cli.command, [...cli.args, ...args], { cwd, env: options.env, detached: true, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-      const signalGroup = (signal: NodeJS.Signals) => {
-        if (child.pid) {
-          try { process.kill(-child.pid, signal); } catch (error: any) { if (error.code !== "ESRCH") throw error; }
-        }
-      };
+      const startedAt = Date.now();
+      let child: ChildProcess;
+      try {
+        child = spawnCli(cli, args, { cwd, env: options.env, ...TREE_SPAWN, stdio: ["pipe", "pipe", "pipe"] });
+      } catch (error: any) {
+        return failed("exit", `${harness} could not start: ${error?.message ?? error}`);
+      }
+      const signals: Promise<void>[] = [];
       let outcome: TurnResult | undefined;
+      let interrupting = false;
       let escalation: NodeJS.Timeout | undefined;
       const interrupt = (result: TurnResult) => {
         outcome = result;
-        if (escalation) return;
+        if (interrupting) return;
+        interrupting = true;
         options.revokeBoard();
-        signalGroup("SIGTERM");
-        escalation = setTimeout(() => signalGroup("SIGKILL"), 350);
+        signals.push(stopTree(child.pid, "SIGTERM"));
+        // Windows has no SIGTERM: stopTree already force-stopped the whole tree there.
+        if (!IS_WINDOWS) escalation = setTimeout(() => signals.push(stopTree(child.pid, "SIGKILL")), 350);
       };
       const timeoutMs = options.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
       const timer = setTimeout(() => interrupt(failed("timeout", `${harness} turn exceeded ${Math.ceil(timeoutMs / 1000)}s; it was not replayed.`)), timeoutMs);
@@ -190,26 +193,27 @@ export function nativeWorker(options: NativeOptions): WorkerAdapter {
         child.once("error", (error: NodeJS.ErrnoException) => {
           outcome ??= error.code === "ENOENT" ? failed("missing-binary", `${harness} CLI disappeared after preflight.`) : failed("exit", `${harness} could not start.`);
         });
-        child.stdout.on("data", (chunk: Buffer) => {
+        child.stdout!.on("data", (chunk: Buffer) => {
           if (outcome) return;
           try { splitter.push(chunk, line); } catch { interrupt(failed("protocol", `${harness} emitted an oversized JSONL record.`)); }
         });
-        child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-8000); });
-        child.stdin.on("error", () => undefined); // CLI may exit before reading stdin; close determines the outcome.
+        child.stderr!.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-8000); });
+        child.stdin!.on("error", () => undefined); // CLI may exit before reading stdin; close determines the outcome.
         child.once("close", (code, signal) => {
           if (!outcome) splitter.end(line);
           clearTimeout(timer);
           clearTimeout(escalation);
-          signalGroup("SIGKILL"); // Reap helpers that outlived the CLI and no longer hold its pipes open.
-          resolve(outcome ?? rejected ?? ((code === 0 && observed && complete)
+          const result = outcome ?? rejected ?? ((code === 0 && observed && complete)
             ? { type: "completed", text }
             : reportedFailure(harness, `${diagnostic}\n${stderr}`, Boolean(previous)) ?? (code === 0
               ? failed(previous && !observed ? "lost-session" : "protocol", `${harness} exited without a verified session and completed turn.`)
-              : failed("exit", `${harness} exited (${signal ?? code}) before completing the turn.`))));
+              : failed("exit", `${harness} exited (${signal ?? code}) before completing the turn.`)));
+          // Reap helpers that outlived the CLI and no longer hold its pipes open.
+          void Promise.all(signals).then(() => reapTree(child.pid, startedAt)).then(() => resolve(result));
         });
       });
       active = { done, cancel: () => interrupt({ type: "cancelled" }) };
-      child.stdin.end(`${previous ? "" : options.rules + "\n\n"}${prompt}`);
+      child.stdin!.end(`${previous ? "" : options.rules + "\n\n"}${prompt}`);
       try { return await done; } finally { active = undefined; }
     },
     async stop() {

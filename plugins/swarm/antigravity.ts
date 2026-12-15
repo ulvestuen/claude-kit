@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { LineSplitter, type PiCommand } from "./driver.ts";
-import { DEFAULT_TURN_TIMEOUT_MS, failed, probe, requireNativePlatform, type TranscriptEvent, type TurnResult, type WorkerAdapter } from "./worker.ts";
+import { IS_WINDOWS, reapTree, spawnCli, stopTree, TREE_SPAWN } from "./platform.ts";
+import { DEFAULT_TURN_TIMEOUT_MS, failed, probe, type TranscriptEvent, type TurnResult, type WorkerAdapter } from "./worker.ts";
 
 interface Options {
   cli: PiCommand;
@@ -29,7 +30,6 @@ export function antigravityWorker(options: Options): WorkerAdapter {
 
   return {
     async preflight() {
-      requireNativePlatform("agy");
       const help = await probe(cli, ["acp", "--help"], options.preflightCwd, env);
       if (help.code === "ENOENT") throw new Error("agy [missing-binary]: put Antigravity CLI on PATH or set SWARM_AGY_BIN.");
       if (!help.ok || !["--process-per-session", "--dangerously-skip-permissions", "--sandbox"].every((flag) => help.output.includes(flag))) throw new Error("agy [unsupported-cli]: this Antigravity CLI does not expose the required ACP interface. Check `agy acp --help`.");
@@ -37,19 +37,22 @@ export function antigravityWorker(options: Options): WorkerAdapter {
     async deliver(prompt) {
       if (stopped) return cancelled;
       const previous = sessionId;
-      const child = spawn(cli.command, [...cli.args, ...args], { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-      const signal = (sig: NodeJS.Signals) => {
-        if (child.pid) {
-          try { process.kill(-child.pid, sig); } catch (error: any) { if (error.code !== "ESRCH") throw error; }
-        }
-      };
+      const startedAt = Date.now();
+      let child: ChildProcess;
+      try {
+        child = spawnCli(cli, args, { cwd, env, ...TREE_SPAWN, stdio: ["pipe", "pipe", "ignore"] });
+      } catch (error: any) {
+        return failed("exit", `agy could not start: ${error?.message ?? error}`);
+      }
+      const signals: Promise<void>[] = [];
+      const signal = (sig: NodeJS.Signals) => { signals.push(stopTree(child.pid, sig)); };
       let pending: { id: number; method: string; resolve(result: any): void } | undefined;
       let prompting = false;
       let nextId = 0;
       let text = "";
       let outcome: TurnResult | undefined;
       let escalation: NodeJS.Timeout | undefined;
-      const write = (message: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+      const write = (message: object) => child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
       const finish = (result: TurnResult) => {
         if (outcome) return;
         outcome = result;
@@ -59,8 +62,12 @@ export function antigravityWorker(options: Options): WorkerAdapter {
         if (result.type === "failed" || stopped) {
           options.revokeBoard();
           signal("SIGTERM");
-        } else child.stdin.end();
-        escalation = setTimeout(() => signal("SIGKILL"), 350);
+          // Windows has no SIGTERM: stopTree already force-stopped the whole tree there.
+          if (!IS_WINDOWS) escalation = setTimeout(() => signal("SIGKILL"), 350);
+        } else {
+          child.stdin!.end();
+          escalation = setTimeout(() => signal("SIGKILL"), 350);
+        }
       };
       const timeout = options.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
       const timer = setTimeout(() => finish(failed("timeout", `agy turn exceeded ${Math.ceil(timeout / 1000)}s; it was not replayed.`)), timeout);
@@ -112,17 +119,17 @@ export function antigravityWorker(options: Options): WorkerAdapter {
         resolve(msg.result);
       };
       const done = new Promise<TurnResult>((resolve) => {
-        child.stdout.on("data", (chunk: Buffer) => {
+        child.stdout!.on("data", (chunk: Buffer) => {
           if (outcome) return;
           try { splitter.push(chunk, onLine); } catch { finish(protocol()); }
         });
-        child.stdin.on("error", () => undefined);
+        child.stdin!.on("error", () => undefined);
         child.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ENOENT" ? failed("missing-binary", "agy CLI disappeared after preflight.") : failed("exit", "agy could not start.")));
         child.once("close", (code, sig) => {
           if (!outcome) finish(failed("exit", `agy exited (${sig ?? code}) before completing the turn.`));
           clearTimeout(escalation);
-          signal("SIGKILL");
-          resolve(outcome!);
+          const result = outcome!;
+          void Promise.all(signals).then(() => reapTree(child.pid, startedAt)).then(() => resolve(result));
         });
       });
       active = { done, stop: () => finish(cancelled) };

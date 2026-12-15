@@ -30,7 +30,8 @@ claude plugin install swarm@claude-kit
 
 Requires Node.js 22.18 or later on `PATH` (the plugin runs its TypeScript
 directly, with no build step or dependencies) and an interactive Claude Code
-session (plugin monitors do not run under `claude -p`).
+session (plugin monitors do not run under `claude -p`). It runs on macOS,
+Linux, and Windows; see [Windows](#windows).
 
 ## Commands
 
@@ -92,6 +93,29 @@ failure.
 can run shell commands, and can access files outside the task directory as
 your user. A worktree separates checkouts, not permissions. Use workers with
 repositories, inputs, and CLI settings you trust.
+
+## Windows
+
+Swarm works the same on Windows, with these differences in how it starts and
+stops worker CLIs:
+
+- **Finding CLIs.** A harness name (or a `SWARM_<HARNESS>_BIN` value without an
+  extension) is looked up on `PATH` with `PATHEXT`, never in the current
+  directory. A `.exe` runs directly. An npm or pnpm `.cmd` shim (what
+  `npm install -g` creates) runs as `node <script>`, so Swarm's JSON and
+  multi-line arguments pass intact. Any other `.cmd`/`.bat` runs through
+  `cmd.exe` with its arguments escaped; it cannot take multi-line arguments,
+  which Pi workers need, so point `SWARM_PI_BIN` at Pi's `.exe` or `.js` entry
+  point if Pi is not installed through npm.
+- **Stopping workers.** Windows has no process groups or signals. Swarm stops a
+  native worker's whole process tree with `taskkill /T /F` right away, where
+  POSIX first sends `SIGTERM`; a cancelled CLI does not get to clean up. When a
+  CLI exits on its own, Swarm stops the helpers it left behind by walking parent
+  process IDs with PowerShell (`Get-CimInstance Win32_Process`), counting only
+  processes the CLI started while it ran. A Pi worker is stopped as on POSIX:
+  `abort`, then closing stdin, then termination.
+- **The monitor** leaves when its Claude Code parent process is gone, checked
+  by PID because Windows does not re-parent orphans.
 
 ## How it maps to Claude Code
 
@@ -182,8 +206,6 @@ Security:
 
 - Resuming a swarm after Claude Code restarts. The state on disk is kept for
   this.
-- Windows: native workers need process-group cleanup, which Swarm does not
-  support there.
 
 ## Development
 
@@ -195,3 +217,6 @@ npm run verify   # tsc --noEmit (erasable syntax only) + node --test
 `test.ts` drives the swarm with fixture CLIs (`fake-native.mjs`,
 `fake-agy.mjs`, `fake-pi.mjs`) in temporary git repositories, and runs the
 real `mcp.ts` and `monitor.ts` processes; no CLI sign-in is needed.
+CI runs the suite on the self-hosted runner and on GitHub's `windows-latest`;
+`platform.ts` holds the platform-specific process handling, and its Windows
+tests (npm shims, `cmd.exe` escaping, process-tree cleanup) run only there.

@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
 import { RpcWorker, type PiCommand, type RpcWorkerOptions } from "./driver.ts";
+import { execCli } from "./platform.ts";
 
 export const DEFAULT_TURN_TIMEOUT_MS = 60 * 60_000;
 export const HARNESSES = ["pi", "claude", "codex", "agy"] as const;
@@ -22,16 +22,16 @@ export function failed(failure: Failure, reason: string): TurnResult & { type: "
   return { type: "failed", failure, reason };
 }
 
-export function requireNativePlatform(harness: Exclude<Harness, "pi">) {
-  if (process.platform === "win32") throw new Error(`${harness} workers require process-group cleanup, which Swarm does not support on Windows.`);
-}
-
 export async function probe(cli: PiCommand, args: string[], cwd: string, env?: NodeJS.ProcessEnv) {
   return new Promise<{ ok: boolean; output: string; code?: string | number | null; killed?: boolean }>((resolve) => {
-    const child = execFile(cli.command, [...cli.args, ...args], { cwd, env, timeout: 8_000, killSignal: "SIGKILL", windowsHide: true }, (error, stdout, stderr) => {
-      resolve({ ok: !error, output: stdout + "\n" + stderr, code: error?.code, killed: error?.killed });
-    });
-    child.stdin?.end();
+    try {
+      const child = execCli(cli, args, { cwd, env, timeout: 8_000, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
+        resolve({ ok: !error, output: stdout + "\n" + stderr, code: error?.code, killed: error?.killed });
+      });
+      child.stdin?.end();
+    } catch (error: any) {
+      resolve({ ok: false, output: String(error?.message ?? error), code: error?.code });
+    }
   });
 }
 

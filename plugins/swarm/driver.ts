@@ -2,13 +2,13 @@
 // (not readline, which also splits on U+2028/U+2029), correlates command responses by id, answers extension dialogs
 // with "cancelled" so a worker can never block on a UI nobody sees, and reports every session event. See docs/rpc.md.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-export interface PiCommand {
-  command: string;
-  args: string[];
-}
+import { spawnCli, type Cli } from "./platform.ts";
+
+/** A resolved CLI (see platform.ts resolveCli). */
+export type PiCommand = Cli;
 
 /** Splits a byte stream into LF-terminated records, dropping an optional CR. Unicode separators stay inside records. */
 export class LineSplitter {
@@ -80,7 +80,7 @@ export class RpcWorker {
     this.stderr = "";
     const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
     for (const key of this.options.unset ?? []) delete childEnv[key];
-    const child = spawn(pi.command, [...pi.args, "--mode", "rpc", ...this.options.args, ...extraArgs], {
+    const child = spawnCli(pi, ["--mode", "rpc", ...this.options.args, ...extraArgs], {
       cwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],

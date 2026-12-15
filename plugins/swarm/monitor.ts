@@ -8,15 +8,17 @@ import { existsSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 
 import { discoveryFile } from "./coordinator.ts";
+import { processAlive } from "./platform.ts";
 
 const [dataDir] = process.argv.slice(2);
 const sessionId = process.env.CLAUDE_CODE_SESSION_ID;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Leave when Claude Code goes away, even if it could not signal us.
+// Leave when Claude Code goes away, even if it could not signal us. POSIX reparents an orphan (ppid changes); Windows
+// keeps the dead parent's PID, so also check that the parent still exists.
 const parent = process.ppid;
 setInterval(() => {
-  if (process.ppid !== parent || process.ppid === 1) process.exit(0);
+  if (process.ppid !== parent || process.ppid === 1 || !processAlive(parent)) process.exit(0);
 }, 2_000).unref();
 process.stdout.on("error", () => process.exit(0));
 
@@ -28,8 +30,7 @@ function discover(): Discovery | null {
   if (!existsSync(file)) return null;
   try {
     const found = JSON.parse(readFileSync(file, "utf8"));
-    process.kill(found.pid, 0);
-    return found;
+    return processAlive(found.pid) ? found : null;
   } catch {
     return null;
   }

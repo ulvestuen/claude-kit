@@ -15,6 +15,7 @@ import { Mutex, readJsonl, SwarmStore } from "./store.ts";
 import { parseSwarmArgs, Swarm } from "./swarm.ts";
 import { Coordinator, discoveryFile, INSTRUCTIONS, WakeOutbox } from "./coordinator.ts";
 import { addWorktree, excludeDir, removeWorktree, worktreeStatus } from "./worktree.ts";
+import { commandLine, escapeBatchArgument, IS_WINDOWS, processAlive, reapTree, resolveCli, shimTarget, spawnCli, stopTree, TREE_SPAWN, type Cli } from "./platform.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const tmp = (p = "swarm-") => mkdtempSync(join(tmpdir(), p));
@@ -284,6 +285,115 @@ describe("worktree", () => {
   });
 });
 
+describe("platform", () => {
+  const NPM_SHIM = [
+    "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"', "  SET PATHEXT=%PATHEXT:;.JS;=;%", ")", "",
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@acme\\cli\\bin\\cli.js" %*',
+  ].join("\r\n");
+  const PNPM_SHIM = '@SETLOCAL\r\n@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\..\\pnpm\\global\\cli\\index.js" %*\r\n) ELSE (\r\n  node  "%~dp0\\..\\pnpm\\global\\cli\\index.js" %*\r\n)\r\n';
+  function virtual(files: Record<string, string>, env: NodeJS.ProcessEnv = { Path: "C:\\bin;C:\\npm", PATHEXT: ".COM;.EXE;.BAT;.CMD;.VBS;.JS" }) {
+    const lower = new Map(Object.entries(files).map(([k, v]) => [k.toLowerCase(), v]));
+    return (value: string, cwd = "C:\\work") => resolveCli(value, { cwd, env, platform: "win32", node: "C:\\node\\node.exe",
+      isFile: (f) => lower.has(f.toLowerCase()), readFile: (f) => lower.get(f.toLowerCase()) ?? "" });
+  }
+
+  it("finds Windows CLIs on Path with PATHEXT, runs npm and pnpm shims with node, and never the sh shim", () => {
+    const resolve = virtual({
+      "C:\\npm\\claude": "#!/bin/sh", "C:\\npm\\claude.cmd": NPM_SHIM, "C:\\npm\\node_modules\\@acme\\cli\\bin\\cli.js": "",
+      "C:\\bin\\codex.exe": "", "C:\\npm\\codex.cmd": NPM_SHIM,
+      "C:\\npm\\pi.cmd": PNPM_SHIM, "C:\\pnpm\\global\\cli\\index.js": "",
+      "C:\\npm\\wrapped.bat": "@call other.exe %*",
+    });
+    assert.deepEqual(resolve("claude"), { command: "C:\\node\\node.exe", args: ["C:\\npm\\node_modules\\@acme\\cli\\bin\\cli.js"] });
+    assert.deepEqual(resolve("codex"), { command: "C:\\bin\\codex.exe", args: [] }, "PATH order wins");
+    assert.deepEqual(resolve("pi"), { command: "C:\\node\\node.exe", args: ["C:\\pnpm\\global\\cli\\index.js"] });
+    assert.deepEqual(resolve("wrapped"), { command: "C:\\npm\\wrapped.bat", args: [], batch: true });
+    assert.deepEqual(resolve("agy"), { command: "agy", args: [] }, "not found: ENOENT at spawn");
+    assert.deepEqual(resolve(".\\tools\\fake.mjs"), { command: "C:\\node\\node.exe", args: ["C:\\work\\tools\\fake.mjs"] });
+    assert.deepEqual(resolve("D:/tools/agy"), { command: "D:/tools/agy", args: [] });
+  });
+
+  it("prefers a node.exe next to the shim, and an exe shim target", () => {
+    const resolve = virtual({ "C:\\npm\\claude.cmd": NPM_SHIM, "C:\\npm\\node.exe": "", "C:\\npm\\node_modules\\@acme\\cli\\bin\\cli.js": "",
+      "C:\\npm\\native.cmd": '@"%~dp0\\..\\tools\\native.exe"   %*', "C:\\tools\\native.exe": "" });
+    assert.deepEqual(resolve("claude"), { command: "C:\\npm\\node.exe", args: ["C:\\npm\\node_modules\\@acme\\cli\\bin\\cli.js"] });
+    assert.deepEqual(resolve("native"), { command: "C:\\tools\\native.exe", args: [] });
+    assert.equal(shimTarget(NPM_SHIM, "C:\\npm\\claude.cmd"), "C:\\npm\\node_modules\\@acme\\cli\\bin\\cli.js");
+  });
+
+  it("leaves POSIX names to PATH and runs .js overrides with node", () => {
+    assert.deepEqual(resolveCli("claude", { cwd: "/w", platform: "linux" }), { command: "claude", args: [] });
+    assert.deepEqual(resolveCli("bin/fake.mjs", { cwd: "/w", platform: "darwin", node: "/n/node" }), { command: "/n/node", args: ["/w/bin/fake.mjs"] });
+  });
+
+  it("escapes batch-file arguments for cmd.exe and refuses multi-line ones", () => {
+    const run = commandLine({ command: "C:\\npm\\x.cmd", args: [], batch: true }, ["a&b", '{"k":"v w"}'], { ComSpec: "C:\\Windows\\system32\\cmd.exe" });
+    assert.equal(run.file, "C:\\Windows\\system32\\cmd.exe");
+    assert.equal(run.verbatim, true);
+    assert.deepEqual(run.args.slice(0, 3), ["/d", "/s", "/c"]);
+    assert.ok(!/[^^]&/.test(run.args[3]), "every & is escaped");
+    assert.throws(() => escapeBatchArgument("two\nlines"), /multi-line/);
+    assert.deepEqual(commandLine({ command: "node", args: ["x.js"] }, ["a b"]), { file: "node", args: ["x.js", "a b"], verbatim: false });
+  });
+
+  // Real Windows behaviour: npm shims, cmd.exe escaping, and process-tree cleanup.
+  describe("on Windows", { skip: !IS_WINDOWS }, () => {
+    const ARGS = ['{"mcpServers":{"swarm_board":{"type":"http","headers":{"x-swarm-token":"${SWARM_TOKEN}"}}}}', 'shell_environment_policy.exclude=["SWARM_TOKEN"]',
+      "a&b|c<d>e^f", "%PATH%", "!PATH!", "trailing\\", 'back\\"slash', "", "with space", "(paren) semi;colon,comma *?", "100%"];
+    function bin() {
+      const dir = tmp("swarm-bin-");
+      const pkg = join(dir, "node_modules", "fakecli");
+      execFileSync(process.execPath, ["-e", `require("fs").mkdirSync(${JSON.stringify(pkg)}, { recursive: true })`]);
+      writeFileSync(join(pkg, "argv.mjs"), "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+      writeFileSync(join(dir, "fakecli.cmd"), NPM_SHIM.replace("@acme\\cli\\bin\\cli.js", "fakecli\\argv.mjs"));
+      writeFileSync(join(dir, "plain.cmd"), `@"${process.execPath}" "${join(pkg, "argv.mjs")}" %*\r\n`);
+      return dir;
+    }
+    const run = (cli: Cli, args: string[]) => new Promise<string[]>((resolve, reject) => {
+      const child = spawnCli(cli, args, { stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      child.stdout!.on("data", (c) => (out += c));
+      child.once("error", reject);
+      child.once("close", (code) => (code === 0 ? resolve(JSON.parse(out)) : reject(new Error(`exit ${code}: ${out}`))));
+    });
+
+    it("runs an npm .cmd shim found on PATH as node <script>, with multi-line and JSON arguments intact", async () => {
+      const dir = bin();
+      const cli = resolveCli("fakecli", { cwd: tmpdir(), env: { ...process.env, PATH: `${dir};${process.env.PATH}` } });
+      assert.equal(cli.batch, undefined);
+      assert.deepEqual(cli.args, [join(dir, "node_modules", "fakecli", "argv.mjs")]);
+      const args = [...ARGS, "line one\nline two"];
+      assert.deepEqual(await run(cli, args), args);
+    });
+
+    it("passes arguments through cmd.exe to batch files unchanged", async () => {
+      const dir = bin();
+      assert.deepEqual(resolveCli(join(dir, "plain"), { cwd: tmpdir() }).batch, true);
+      assert.deepEqual(await run({ command: join(dir, "plain.cmd"), args: [], batch: true }, ARGS), ARGS);
+      assert.deepEqual(await run({ command: join(dir, "fakecli.cmd"), args: [], batch: true }, ARGS), ARGS);
+    });
+
+    it("stops a running process tree, and reaps helpers left behind by a process that exited", async () => {
+      const parent = spawn(process.execPath, ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); console.log(c.pid); setInterval(() => {}, 1000);`], { ...TREE_SPAWN, stdio: ["ignore", "pipe", "inherit"] });
+      const helper = await new Promise<number>((resolve) => parent.stdout!.once("data", (c) => resolve(Number(String(c).trim()))));
+      await stopTree(parent.pid, "SIGTERM");
+      await until(() => !processAlive(parent.pid!) && !processAlive(helper), "tree stopped", 5_000);
+
+      const startedAt = Date.now();
+      // Detached: Node kills its other children when it exits (libuv job object), so only a detached helper is left behind.
+      const short = spawn(process.execPath, ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true }); c.unref(); console.log(c.pid);`], { ...TREE_SPAWN, stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      short.stdout!.on("data", (c) => (out += c));
+      await new Promise((resolve) => short.once("close", resolve));
+      const orphan = Number(out.trim());
+      assert.ok(processAlive(orphan));
+      await reapTree(short.pid, startedAt);
+      await until(() => !processAlive(orphan), "orphan reaped", 5_000);
+    });
+  });
+});
+
 function http(port: number, path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const req = request({ host: "127.0.0.1", port, path, method: init.method ?? "GET", headers: init.headers }, (res) => {
@@ -372,7 +482,7 @@ describe("server", () => {
   });
 });
 
-describe("native swarm", { skip: process.platform === "win32" }, () => {
+describe("native swarm", () => {
   async function setup(t: import("node:test").TestContext, extra: NodeJS.ProcessEnv = {}) {
     const cwd = gitRepo();
     const log = join(cwd, ".git", "native.log");
@@ -385,7 +495,7 @@ describe("native swarm", { skip: process.platform === "win32" }, () => {
     t.after(() => { for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value; });
     writeFileSync(script, JSON.stringify({ claude: [{ when: "inspect first", post: "@codex verify the README" }] }));
     const swarm = await Swarm.start({ goal: "Verify the parser", cwd, pi: { command: process.execPath, args: [join(HERE, "fake-pi.mjs")] }, coordinator: new FakeAgent() });
-    t.after(async () => { await swarm.stop(); rmSync(cwd, { recursive: true, force: true }); });
+    t.after(async () => { await swarm.stop(); rmSync(cwd, { recursive: true, force: true, maxRetries: 10 }); });
     return { swarm, entries: () => readJsonl<any>(log) };
   }
 
@@ -464,7 +574,7 @@ describe("native swarm", { skip: process.platform === "win32" }, () => {
   });
 });
 
-describe("native transport (fixture CLI only)", { skip: process.platform === "win32" }, () => {
+describe("native transport (fixture CLI only)", () => {
   async function fixture(t: import("node:test").TestContext, rules: object[], timeoutMs?: number) {
     const cwd = tmp();
     const script = join(cwd, "rules.json");
@@ -486,9 +596,9 @@ describe("native transport (fixture CLI only)", { skip: process.platform === "wi
     // Exercise the retained transport against the fixture executable, never the real native CLI.
     const worker = nativeWorker({ harness: "claude", cli: { command: process.execPath, args: [join(HERE, "fake-native.mjs")] }, cwd,
       model: "claude-sonnet-4-6", effort: "high", timeoutMs, rules: "You are the builder.",
-      env: { SWARM_NAME: "builder", SWARM_TOKEN: "fixture-worker-token", FAKE_NATIVE_SCRIPT: script, FAKE_NATIVE_LOG: log },
+      env: { ...process.env, SWARM_NAME: "builder", SWARM_TOKEN: "fixture-worker-token", FAKE_NATIVE_SCRIPT: script, FAKE_NATIVE_LOG: log },
       boardUrl: `http://127.0.0.1:${server.port}/api/worker/mcp`, onRecord: (r) => records.push(r), revokeBoard: () => { authorized = false; } });
-    t.after(async () => { await worker.stop(); await server.close(); rmSync(cwd, { recursive: true, force: true }); });
+    t.after(async () => { await worker.stop(); await server.close(); rmSync(cwd, { recursive: true, force: true, maxRetries: 10 }); });
     return { worker, cwd, records, posts, log: () => readJsonl<any>(log) };
   }
 
@@ -524,7 +634,7 @@ describe("native transport (fixture CLI only)", { skip: process.platform === "wi
     await until(() => log().some((e) => e.event === "ready-to-cancel"), "fixture ready to cancel");
     await worker.stop();
     assert.deepEqual(await turn, { type: "cancelled" });
-    assert.equal(log().find((e) => e.event === "late")?.status, 401);
+    assert.equal(log().find((e) => e.event === "late")?.status, IS_WINDOWS ? undefined : 401);
     const helperPid = log().find((e) => e.event === "ready-to-cancel").helperPid;
     assert.ok(helperPid);
     assert.throws(() => process.kill(helperPid, 0), { code: "ESRCH" });
@@ -535,7 +645,15 @@ describe("native transport (fixture CLI only)", { skip: process.platform === "wi
   it("times out a hung fixture turn", async (t) => {
     const { worker, log } = await fixture(t, [{ when: "hold", linger: true }], 1_000);
     assert.match(JSON.stringify(await worker.deliver("hold")), /"failure":"timeout"/);
-    assert.equal(log().find((e) => e.event === "late")?.status, 401);
+    assert.equal(log().find((e) => e.event === "late")?.status, IS_WINDOWS ? undefined : 401);
+  });
+
+  it("stops helpers a finished CLI left running", async (t) => {
+    const { worker, log } = await fixture(t, [{ when: "spawn", orphan: true }]);
+    assert.equal((await worker.deliver("spawn a helper")).type, "completed");
+    const helperPid = log().find((e) => e.event === "orphan")?.helperPid;
+    assert.ok(helperPid);
+    await until(() => !processAlive(helperPid), "orphaned helper stopped", 5_000);
   });
 });
 
@@ -663,7 +781,7 @@ describe("swarm end to end (fake pi workers, temp git repo)", () => {
   });
 });
 
-describe("Claude Code coordinator", { skip: process.platform === "win32" }, () => {
+describe("Claude Code coordinator", () => {
   function collect(child: import("node:child_process").ChildProcess) {
     let out = "";
     child.stdout!.setEncoding("utf8");
@@ -700,8 +818,8 @@ describe("Claude Code coordinator", { skip: process.platform === "win32" }, () =
       monitor.kill();
       await coordinator.teardown(false);
       for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value;
-      rmSync(cwd, { recursive: true, force: true });
-      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 10 });
     });
 
     assert.match((await coordinator.call("swarm_status")).text, /No swarm is running/);

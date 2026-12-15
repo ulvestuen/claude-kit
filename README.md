@@ -13,7 +13,9 @@ claude-kit is not published. You install it into your own Claude Code from a
 local clone, and Claude Code then reads the plugin straight from that folder.
 
 Requirements: Claude Code, Node.js 22.18 or later on `PATH` (`node --version`),
-and Git.
+and Git. macOS, Linux, and Windows are supported. On Windows, run the commands
+below in PowerShell with `$HOME` in place of `~` (for example
+`claude plugin marketplace add $HOME\Code\ulvestuen\claude-kit`).
 
 1. Clone the repository (any location works; this README uses `~/Code/ulvestuen/claude-kit`):
 
