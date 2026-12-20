@@ -42,7 +42,8 @@ export interface RouterOptions {
 export type SwarmEvent =
   | { type: "board"; message: BoardMessage }
   | { type: "roster"; members: Member[] }
-  | { type: "transcript"; name: string; record: unknown };
+  | { type: "transcript"; name: string; record: unknown }
+  | { type: "plan"; plan: unknown };
 
 export function formatMessages(messages: BoardMessage[]): string {
   if (!messages.length) return "(no messages)";
@@ -109,7 +110,10 @@ export class Router extends EventEmitter {
   }
 
   /** Append a message and route its mentions. Returns once state transitions are recorded (not when agents finish). */
-  async post(from: string, body: string, kind: Kind = "message"): Promise<BoardMessage> {
+  /**
+   * `wake` limits which mentioned members are woken (an empty list records the message without waking anyone).
+   */
+  async post(from: string, body: string, kind: Kind = "message", options: { wake?: string[] } = {}): Promise<BoardMessage> {
     // System notices name the affected member ("@w1 stopped") but must only wake the coordinator: waking the
     // subject of a crash report would restart it in a loop.
     const parsed = parseMentions(body, this.names());
@@ -117,7 +121,7 @@ export class Router extends EventEmitter {
     const message = await this.store.append({ from, mentions, kind, body });
     this.emitEvent({ type: "board", message });
     await this.lock.run(async () => {
-      for (const target of this.targets(message)) await this.request(target);
+      for (const target of this.targets(message)) if (!options.wake || options.wake.includes(target)) await this.request(target);
     });
     return message;
   }

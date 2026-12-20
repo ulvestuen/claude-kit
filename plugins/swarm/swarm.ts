@@ -7,6 +7,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { antigravityWorker } from "./antigravity.ts";
+import { briefFor, spawnOrder, validatePlan, type PlanInput, type SwarmPlan } from "./plan.ts";
 import type { PiCommand } from "./driver.ts";
 import { nativeInvocation, nativeWorker } from "./native.ts";
 import { COORDINATOR, HUMAN, Router, validName, type AgentHandle, type SwarmEvent } from "./router.ts";
@@ -55,6 +56,8 @@ export interface AddOptions {
   harness?: Harness;
   model?: string;
   effort?: string;
+  /** Post the brief without waking the worker; it wakes on its first later mention (a planned handoff). */
+  deferWake?: boolean;
 }
 
 export interface StopReport {
@@ -66,15 +69,15 @@ export interface StopReport {
 
 export type SwarmCommand =
   | { action: "start"; goal: string; limits: Partial<SwarmLimits>; port?: number }
-  | { action: "ui" | "status" | "stop" | "help" };
+  | { action: "ui" | "status" | "stop" | "help" | "tui" | "plan" };
 
 const FLAGS: Record<string, keyof SwarmLimits | "port"> = { "--max-active": "maxActive", "--max-workers": "maxWorkers", "--max-wakes": "maxWakes", "--port": "port" };
 
-/** `/swarm <goal> [--max-active N] [--max-workers N] [--max-wakes N] [--port N]`, or `/swarm ui|status|stop`. Env: SWARM_MAX_ACTIVE, ... */
+/** `/swarm <goal> [--max-active N] [--max-workers N] [--max-wakes N] [--port N]`, or `/swarm ui|tui|plan|status|stop`. Env: SWARM_MAX_ACTIVE, ... */
 export function parseSwarmArgs(input: string, env: NodeJS.ProcessEnv = process.env): SwarmCommand {
   const text = input.trim();
   if (!text || text === "help") return { action: "help" };
-  if (["ui", "status", "stop"].includes(text)) return { action: text as "ui" | "status" | "stop" };
+  if (["ui", "tui", "plan", "status", "stop"].includes(text)) return { action: text as "ui" | "tui" | "plan" | "status" | "stop" };
   const values: Partial<Record<keyof SwarmLimits | "port", number>> = {};
   for (const key of Object.values(FLAGS)) {
     const fromEnv = env[`SWARM_${key.replace(/[A-Z]/g, (c) => "_" + c).toUpperCase()}`];
@@ -128,6 +131,9 @@ export class Swarm {
   readonly router: Router;
   readonly uiToken = randomBytes(18).toString("base64url");
   server: SwarmServer | null = null;
+  /** The latest proposed or approved plan; null until the coordinator proposes one. */
+  plan: SwarmPlan | null = null;
+  private approvedWorkers: SwarmPlan["workers"] | null = null;
   private readonly workerChanges = new Mutex();
   private readonly workers = new Map<string, WorkerAdapter>();
   private readonly tokens = new Map<string, string>();
@@ -178,12 +184,58 @@ export class Swarm {
     return () => this.router.off("event", listener);
   }
 
+  /** True once the user has approved a plan; later amendments run without another review. */
+  get planApproved(): boolean {
+    return this.approvedWorkers !== null;
+  }
+
   liveMembers(): Member[] {
     return this.store.getRoster().members.filter((m) => m.name !== COORDINATOR && m.state !== "killed");
   }
 
   async add(input: AddOptions): Promise<{ member: Member; brief: BoardMessage }> {
     return this.workerChanges.run(() => this.addWorker(input));
+  }
+
+  /** Record a new revision of the coordinator's plan for the user to review. Nothing is spawned yet. */
+  async proposePlan(input: PlanInput): Promise<SwarmPlan> {
+    if (this.stopping) throw new Error("The swarm is stopping.");
+    const taken = this.store.getRoster().members.map((m) => m.name);
+    const checked = validatePlan(input, { maxWorkers: this.limits.maxWorkers - this.liveMembers().length, taken, isRepo: this.isRepo });
+    return this.setPlan({ ...checked, revision: (this.plan?.revision ?? 0) + 1, status: "proposed" });
+  }
+
+  async setPlan(plan: SwarmPlan): Promise<SwarmPlan> {
+    this.plan = plan;
+    await this.store.writePlan(plan);
+    this.router.emitEvent({ type: "plan", plan });
+    return plan;
+  }
+
+  /**
+   * Approve the plan (possibly as adjusted by the user) and spawn its workers in stage order. First-stage workers
+   * wake on their brief; later stages get their brief now and wake on the first handoff that mentions them.
+   * Stops at the first worker that cannot start and reports which ones did.
+   */
+  async approvePlan(plan: Pick<SwarmPlan, "summary" | "workers">): Promise<{ plan: SwarmPlan; added: Member[]; error?: string }> {
+    const taken = this.store.getRoster().members.map((m) => m.name);
+    const checked = validatePlan(plan, { maxWorkers: this.limits.maxWorkers - this.liveMembers().length, taken, isRepo: this.isRepo });
+    // An amendment adds workers to an earlier approved plan; the graph keeps showing the earlier ones.
+    const earlier = this.approvedWorkers ?? [];
+    const approved = await this.setPlan({ summary: checked.summary || this.plan?.summary || "", workers: [...earlier, ...checked.workers], revision: this.plan?.revision ?? 1, status: "approved" });
+    this.approvedWorkers = approved.workers;
+    const order = spawnOrder(checked);
+    const first = new Set(spawnOrder.stages(checked)[0] ?? []);
+    const added: Member[] = [];
+    for (const w of order) {
+      try {
+        const { member } = await this.add({ ...w, brief: briefFor(w), deferWake: !first.has(w.name) });
+        added.push(member);
+      } catch (error: any) {
+        return { plan: approved, added, error: `@${w.name}: ${error.message}` };
+      }
+    }
+    return { plan: approved, added };
   }
 
   private async addWorker(input: AddOptions): Promise<{ member: Member; brief: BoardMessage }> {
@@ -227,7 +279,7 @@ export class Swarm {
     this.attachWorker(name, harness, token, worker);
     this.router.emitEvent({ type: "roster", members: this.store.getRoster().members });
     // The brief is an ordinary @mention: it wakes the worker through the same router as every other message.
-    const brief = await this.router.post(COORDINATOR, `@${name} ${input.brief.trim()}`, "brief");
+    const brief = await this.router.post(COORDINATOR, `@${name} ${input.brief.trim()}`, "brief", input.deferWake ? { wake: [] } : {});
     return { member: this.store.member(name)!, brief };
   }
 
@@ -403,7 +455,7 @@ export class Swarm {
     const html = existsSync(UI_FILE) ? readFileSync(UI_FILE, "utf8") : "<!doctype html><p>ui.html missing</p>";
     return {
       html: () => html,
-      state: () => ({ id: this.id, goal: this.goal, dir: relative(this.root, this.store.dir) || this.store.dir, limits: this.limits, roster: this.store.getRoster(), board: this.store.messages(), queued: this.router.queued() }),
+      state: () => ({ id: this.id, goal: this.goal, dir: relative(this.root, this.store.dir) || this.store.dir, limits: this.limits, roster: this.store.getRoster(), board: this.store.messages(), queued: this.router.queued(), plan: this.plan }),
       transcript: (name: string) => (this.store.member(name) ? this.store.transcript(name) : null),
       humanPost: (body: string) => this.post(HUMAN, body, "message"),
       workerName: (token: string) => this.tokens.get(token) ?? null,
@@ -415,6 +467,7 @@ export class Swarm {
         this.onEvent((event) => {
           if (event.type === "board") listener("board", event.message);
           else if (event.type === "roster") listener("roster", { members: event.members, queued: this.router.queued() });
+          else if (event.type === "plan") listener("plan", event.plan);
           else listener("transcript", { name: event.name, record: event.record });
         }),
     };

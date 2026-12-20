@@ -1,7 +1,7 @@
 import { after, describe, it } from "node:test";
 import * as assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,7 +13,10 @@ import { formatUnread, parseMentions, Router, validName, type AgentHandle } from
 import { startServer, type ServerApi } from "./server.ts";
 import { Mutex, readJsonl, SwarmStore } from "./store.ts";
 import { parseSwarmArgs, Swarm } from "./swarm.ts";
-import { Coordinator, discoveryFile, INSTRUCTIONS, WakeOutbox } from "./coordinator.ts";
+import { Coordinator, discoveryFile, INSTRUCTIONS, WakeOutbox, type Elicit } from "./coordinator.ts";
+import { closePanes, openPanes, tuiHost, viewerCommand } from "./panes.ts";
+import { briefFor, describePlan, planReviewText, planToText, spawnOrder, textToPlan, validatePlan } from "./plan.ts";
+import { boardLines, clean, fit, hitTest, layoutWorkflow, padAnsi, width, workflowModel, worklogLines, wrap } from "./workflow.mjs";
 import { addWorktree, excludeDir, removeWorktree, worktreeStatus } from "./worktree.ts";
 import { commandLine, escapeBatchArgument, IS_WINDOWS, processAlive, reapTree, resolveCli, shimTarget, spawnCli, stopTree, TREE_SPAWN, type Cli } from "./platform.ts";
 
@@ -840,8 +843,35 @@ describe("Claude Code coordinator", () => {
 
     await until(() => coordinator.outbox!.connected, "monitor connects");
     assert.match((await coordinator.call("swarm_status")).text, /swarm monitor connected/);
-    const added = await coordinator.call("swarm_add", { name: "builder", brief: "implement the parser", workspace: "worktree" });
-    assert.match(added.text, /Added @builder \(claude, \w+\) in worktree .* on swarm\/.*\/builder/);
+    const plan = { summary: "one builder", workers: [{ name: "builder", role: "parser", brief: "implement the parser", workspace: "worktree" }] };
+    // Without a dialog the first plan cannot be approved, and nothing starts.
+    const noDialog = await coordinator.call("swarm_plan", plan);
+    assert.equal(noDialog.isError, true);
+    assert.match(noDialog.text, /cannot show one[\s\S]*No workers were started/);
+    assert.equal(swarm.liveMembers().length, 0);
+    // The user first sends empty feedback (asked again), then edits the plan as JSON, then approves the edited plan.
+    const dialogs: string[] = [];
+    const replies: Array<(message: string) => any> = [
+      () => ({ action: "accept", content: { decision: "feedback", feedback: "  " } }),
+      () => ({ action: "accept", content: { decision: "edit" } }),
+      (message) => {
+        const file = message.split("\n").find((l) => l.endsWith("plan-edit.json"))!;
+        writeFileSync(file, readFileSync(file, "utf8").replace('"parser"', '"implements the parser"'));
+        return { action: "accept", content: { next: "review" } };
+      },
+      () => ({ action: "accept", content: { decision: "approve" } }),
+    ];
+    const elicit: Elicit = async (message) => {
+      dialogs.push(message);
+      return replies.shift()!(message);
+    };
+    const added = await coordinator.call("swarm_plan", plan, { elicit });
+    assert.equal(added.isError, undefined, added.text);
+    assert.match(dialogs[0], /Approve swarm plan r1\?[\s\S]*Stage 1 \(starts at once\)\n  @builder — parser\n    Claude Code · worktree → @coordinator\n    implement the parser/);
+    assert.match(dialogs[1], /^To send feedback, write it in the Feedback field\./);
+    assert.match(dialogs[3], /r2\?[\s\S]*@builder — implements the parser/);
+    assert.match(added.text, /approved plan r2 as edited by the user[\s\S]*Started: @builder \(claude, worktree swarm\/.*\/builder\)/);
+    assert.equal(swarm.plan!.status, "approved");
     await until(() => output().includes("implemented and committed"), "coordinator wake via monitor");
     assert.doesNotMatch(output(), /Swarm \S+ started\./);
     assert.match(output(), /since your last turn \(#3–#3\)/);
@@ -857,6 +887,13 @@ describe("Claude Code coordinator", () => {
     assert.match((await coordinator.call("swarm_command", { args: "ui" })).text, /UI: http:\/\/127\.0\.0\.1/);
     assert.deepEqual(opened, [swarm.url]);
     assert.match((await coordinator.call("swarm_command", { args: "status" })).text, /@builder\s+waiting\s+claude worktree/);
+    assert.match((await coordinator.call("swarm_command", { args: "plan" })).text, /plan r2 approved\none builder[\s\S]*@builder\s+waiting[\s\S]*→ @coordinator ✓/);
+
+    // After the first approval, amendments start at once without a dialog.
+    const amended = await coordinator.call("swarm_plan", { workers: [{ name: "docs", brief: "document the parser" }] });
+    assert.equal(amended.isError, undefined, amended.text);
+    assert.match(amended.text, /approved automatically[\s\S]*Started: @docs \(claude, inherit\)/);
+    assert.deepEqual(swarm.plan!.workers.map((w) => w.name), ["builder", "docs"]);
 
     // A wrong token cannot read the coordinator's wakes.
     const port = swarm.server!.port;
@@ -887,11 +924,306 @@ describe("Claude Code coordinator", () => {
     const [init, list, help] = await rpc({ SWARM_ROLE: "" }, requests);
     assert.equal(init.result.protocolVersion, "2025-06-18");
     assert.match(init.result.instructions, /swarm board/);
-    assert.deepEqual(list.result.tools.map((x: any) => x.name), ["swarm_command", "swarm_add", "swarm_status", "swarm_kill", "board_post", "board_read"]);
+    assert.deepEqual(list.result.tools.map((x: any) => x.name), ["swarm_command", "swarm_plan", "swarm_status", "swarm_kill", "board_post", "board_read"]);
     assert.match(help.result.content[0].text, /\/swarm stop/);
     const [workerInit, workerList, workerCall] = await rpc({ SWARM_ROLE: "worker" }, requests);
     assert.equal(workerInit.result.instructions, undefined);
     assert.deepEqual(workerList.result.tools, []);
     assert.equal(workerCall.result.isError, true);
+  });
+});
+describe("swarm plan", () => {
+  const plan = {
+    summary: "build then verify",
+    workers: [
+      { name: "verifier", role: "checks", brief: "check the parser", handoff: ["coordinator"] },
+      { name: "Builder", role: "implements", brief: "implement the parser", workspace: "worktree", handoff: ["@verifier"] },
+      { name: "docs", brief: "write docs" },
+    ],
+  };
+
+  it("validates names, handoffs, harnesses and limits, reporting every problem", () => {
+    const ok = validatePlan(plan, { maxWorkers: 8, isRepo: true });
+    assert.deepEqual(ok.workers.map((w) => [w.name, w.handoff]), [["verifier", ["coordinator"]], ["builder", ["verifier"]], ["docs", ["coordinator"]]]);
+    assert.throws(
+      () => validatePlan({ workers: [{ name: "all", brief: "" }, { name: "a", brief: "x", handoff: ["ghost", "a"], harness: "vim" as any }, { name: "b", brief: "y", workspace: "worktree" }] }, { maxWorkers: 2, isRepo: false }),
+      (e: Error) => ["3 workers; the limit is 2", 'Invalid worker name "all"', "hands off to @ghost", "hands off to itself", "unsupported harness vim", 'workspace "worktree" needs a git repository'].every((s) => e.message.includes(s)),
+    );
+    assert.throws(() => validatePlan({ workers: [{ name: "x", brief: "b" }] }, { maxWorkers: 8, isRepo: true, taken: ["x"] }), /already exists/);
+  });
+
+  it("orders workers by stage and appends the approved handoff to a brief that lacks it", () => {
+    const ok = validatePlan(plan, { maxWorkers: 8, isRepo: true });
+    assert.deepEqual(spawnOrder.stages(ok), [["builder", "docs"], ["verifier"]]);
+    assert.deepEqual(spawnOrder(ok).map((w) => w.name), ["builder", "docs", "verifier"]);
+    assert.match(briefFor(ok.workers[1]), /mentioning @verifier\.$/);
+    assert.equal(briefFor({ ...ok.workers[1], brief: "then tell @verifier" }), "then tell @verifier");
+    assert.match(describePlan(ok), /@builder — implements \[claude worktree\] → @verifier/);
+  });
+
+  it("round-trips the editable JSON form", () => {
+    const ok = validatePlan(plan, { maxWorkers: 8, isRepo: true });
+    assert.deepEqual(validatePlan(textToPlan(planToText(ok)), { maxWorkers: 8, isRepo: true }), ok);
+    assert.throws(() => textToPlan("{"), /not valid JSON/);
+    assert.throws(() => textToPlan("{}"), /"workers" array/);
+  });
+
+  it("approval spawns stage one at once and wakes later stages on their handoff", async () => {
+    const root = gitRepo();
+    const scriptFile = join(tmp(), "script.json");
+    const logFile = join(tmp(), "pi.log");
+    writeFileSync(scriptFile, JSON.stringify({
+      builder: [{ when: "@builder implement", post: "@verifier ready for review", kind: "result", delayMs: 150 }],
+      verifier: [{ when: "@verifier ready", post: "@coordinator verified", kind: "result" }],
+    }));
+    process.env.FAKE_PI_SCRIPT = scriptFile;
+    process.env.FAKE_PI_LOG = logFile;
+    const coordinator = new FakeAgent();
+    const swarm = await Swarm.start({ goal: "g", cwd: root, pi: { command: process.execPath, args: [join(HERE, "fake-pi.mjs")] }, coordinator });
+    const piPlan = { ...plan, workers: plan.workers.map((w) => ({ ...w, harness: "pi" })) };
+    const events: string[] = [];
+    swarm.onEvent((e) => e.type === "plan" && events.push((e.plan as any).status));
+    try {
+      const proposed = await swarm.proposePlan(piPlan);
+      assert.equal(proposed.status, "proposed");
+      assert.equal(swarm.liveMembers().length, 0, "nothing runs before approval");
+      assert.equal(swarm.planApproved, false, "the first plan needs the user's review");
+      assert.equal(JSON.parse(readFileSync(join(swarm.store.dir, "plan.json"), "utf8")).revision, 1);
+      const result = await swarm.approvePlan(proposed);
+      assert.equal(result.error, undefined);
+      assert.deepEqual(result.added.map((m) => m.name), ["builder", "docs", "verifier"]);
+      assert.equal(swarm.plan!.status, "approved");
+      assert.equal(swarm.planApproved, true, "later amendments are auto-approved");
+      assert.deepEqual(events, ["proposed", "approved"]);
+      // The verifier's brief is on the board, but it waits for the builder's handoff.
+      const verifierBrief = swarm.store.messages().find((m) => m.kind === "brief" && m.mentions[0] === "verifier")!;
+      assert.ok(verifierBrief);
+      assert.equal(swarm.store.member("verifier")!.state, "waiting");
+      assert.equal(swarm.store.member("verifier")!.lastSeenMessageId, 0);
+      await swarm.router.settled("coordinator");
+      await until(() => coordinator.wakes.some((w) => w.includes("verified")), "verifier → coordinator");
+      const prompts = readJsonl<any>(logFile).filter((e) => e.event === "prompt" && e.name === "verifier");
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0].message, /check the parser[\s\S]*ready for review/);
+
+      // An amendment proposes only new workers; the approved graph keeps the earlier ones.
+      await assert.rejects(swarm.proposePlan({ workers: [{ name: "docs", brief: "again", harness: "pi" }] }), /already exists/);
+      const amended = await swarm.proposePlan({ workers: [{ name: "reviewer", brief: "review", handoff: ["verifier"], harness: "pi" }] });
+      const second = await swarm.approvePlan(amended);
+      assert.deepEqual(second.plan.workers.map((w) => w.name), ["verifier", "builder", "docs", "reviewer"]);
+    } finally {
+      await swarm.stop(false);
+      delete process.env.FAKE_PI_SCRIPT;
+      delete process.env.FAKE_PI_LOG;
+    }
+  });
+});
+
+describe("workflow rendering", () => {
+  const plan = { status: "approved", workers: [
+    { name: "builder", role: "implements", brief: "b", workspace: "worktree" as const, handoff: ["verifier"] },
+    { name: "verifier", role: "checks", brief: "v", handoff: ["coordinator", "builder"] },
+  ] };
+
+  it("lays out stages, breaks review loops, and maps clicks to workers", () => {
+    const model = workflowModel({ plan, members: [{ name: "coordinator", state: "waiting" }, { name: "builder", state: "working" }], board: [{ from: "builder", mentions: ["verifier"], kind: "result" }] });
+    assert.deepEqual(model.stages.map((s) => s.map((n) => n.name)), [["builder"], ["verifier"]]);
+    assert.equal(model.nodes[0].targets.get("verifier")!.messages, 1);
+    const { lines, boxes } = layoutWorkflow(model, 60);
+    assert.ok(lines.every((l) => width(l) <= 60), "fits the width");
+    assert.match(lines.join("\n"), /@builder\s+working[\s\S]*→ @verifier ✓[\s\S]*@verifier\s+planned|@verifier\s+starting/);
+    const b = boxes.find((x) => x.name === "verifier")!;
+    assert.equal(hitTest(boxes, b.x + 1, b.y + 2), "verifier");
+    assert.equal(hitTest(boxes, b.x + b.w, b.y), undefined);
+  });
+
+  it("strips terminal escapes from untrusted text and keeps wide characters within width", () => {
+    assert.equal(clean("a\u001b[31mred\u001b[0m\u001b]0;title\u0007b\u0007c"), "aredbc");
+    assert.equal(width(fit("日本語テキスト", 7)), 7);
+    assert.ok(wrap("日本語 テキスト longwordlongword", 6).every((l) => width(l) <= 6));
+    assert.equal(width(padAnsi("\u001b[1mbold\u001b[22m", 8).replace(/\u001b\[[0-9;]*m/g, "")), 8);
+  });
+
+  it("renders board messages and a worklog like the web UI", () => {
+    const board = boardLines([{ id: 3, ts: "2026-01-01T10:00:00Z", from: "builder", mentions: ["verifier"], kind: "result", body: "ready\u001b[2J" }], 40);
+    assert.match(board[0], /#3 .* @builder → @verifier \[result\]/);
+    assert.equal(board[1], "  ready");
+    const log = worklogLines([
+      { type: "wake", ts: 1, text: "[swarm board]\n--- #2 2026-01-01T10:00:00Z @coordinator → @builder [brief]\nimplement" },
+      { type: "tool_execution_start", toolName: "board_post", args: { body: "hi" } },
+      { type: "tool_execution_end", toolName: "board_post", result: { content: [{ type: "text", text: "Posted #3" }] } },
+      { type: "message_end", ts: 2, message: { role: "assistant", content: [{ type: "text", text: "All done." }] } },
+      { type: "agent_settled", ts: 3 },
+    ], 50, {}, "streaming…");
+    const text = log.join("\n");
+    for (const part of ["woken", "1 board message", "@coordinator → @builder [brief]", "tool board_post", "result board_post", "Posted #3", "All done.", "turn settled", "assistant (streaming)"]) assert.ok(text.includes(part), part);
+  });
+
+  it("writes the approval dialog text with stages, selections, and full briefs, stripped of escapes", () => {
+    const ok = validatePlan({ summary: "two steps", workers: plan.workers.map((w) => ({ ...w, brief: w.brief + "\u001b[2J\nline two" })) }, { maxWorkers: 8, isRepo: true });
+    const text = planReviewText("ship it", { ...ok, revision: 2, status: "proposed" });
+    assert.match(text, /^Approve swarm plan r2\? Nothing runs before you approve\.\nGoal: ship it\nPlan: two steps/);
+    assert.match(text, /Stage 1 \(starts at once\)\n  @builder — implements\n    Claude Code · worktree → @verifier\n    b\n    line two\n\nStage 2 \(starts on a handoff\)\n  @verifier — checks\n    Claude Code · shared checkout → @coordinator, @builder/);
+    assert.ok(!text.includes("\u001b"));
+  });
+});
+
+describe("/swarm tui panes", () => {
+  const ok = (stdout = "") => ({ stdout, stderr: "", code: 0 });
+
+  it("requires exactly one of Rex or Herdr, and is off in workers", () => {
+    assert.deepEqual(tuiHost({ REX_BLOCK: "block:1" }), { host: "rex" });
+    assert.deepEqual(tuiHost({ HC_TERMINAL_ID: "t3" }), { host: "herdr" });
+    for (const env of [{}, { REX_BLOCK: "b", HC_TERMINAL_ID: "t" }, { REX_BLOCK: "b", SWARM_ROLE: "worker" }, { REX_BLOCK: "b", SWARM_TERMINAL_HOST: "none" }]) assert.ok("error" in tuiHost(env), JSON.stringify(env));
+    assert.match((tuiHost({ SWARM_TERMINAL_HOST: "herdr" }) as any).error, /HC_TERMINAL_ID is missing/);
+    assert.deepEqual(tuiHost({ SWARM_TERMINAL_HOST: "rex", REX_BLOCK: "b", HC_TERMINAL_ID: "t" }), { host: "rex" });
+    assert.match((tuiHost({}) as any).error, /Rex .* or Herdr App/);
+  });
+
+  it("passes the session file, never the token, to the viewer", () => {
+    const cmd = viewerCommand("/x/viewer.mjs", "/s/tui.json", "/usr/local/bin/node");
+    assert.deepEqual(cmd.workflow, ["/usr/local/bin/node", "/x/viewer.mjs", "workflow", "/s/tui.json"]);
+    assert.equal(viewerCommand("/v", "/s", "/opt/pi/bun").board[0], "node");
+  });
+
+  it("Rex: verifies the coordinator's block, splits right then below without focus, and closes only its own blocks", async () => {
+    const calls: string[][] = [];
+    let n = 0;
+    const exec = async (cmd: string, args: string[]) => {
+      calls.push([cmd, ...args]);
+      return args[0] === "split" ? ok(JSON.stringify({ block_ids: [`block:new${++n}`] })) : ok("{}");
+    };
+    const panes = await openPanes("rex", exec, { REX_BLOCK: "block:pi" }, { workflow: ["node", "v", "workflow", "s"], board: ["node", "v", "board", "s"] });
+    assert.deepEqual(panes, { host: "rex", ids: ["block:new1", "block:new2"] });
+    assert.deepEqual(calls[0], ["rex", "block", "inspect", "block:pi", "--json"]);
+    assert.deepEqual(calls[1].slice(0, 5), ["rex", "split", "-b", "block:pi", "--split=right"]);
+    assert.ok(calls[1].includes("--focus=false") && calls[1].join(" ").endsWith("-- node v workflow s"));
+    assert.deepEqual(calls[2].slice(0, 5), ["rex", "split", "-b", "block:new1", "--split=below"]);
+    calls.length = 0;
+    await closePanes(panes, exec);
+    assert.deepEqual(calls, [["rex", "block", "close", "block:new1"], ["rex", "block", "close", "block:new2"]]);
+  });
+
+  it("Rex: removes the workflow block when the board split fails", async () => {
+    const calls: string[][] = [];
+    const exec = async (cmd: string, args: string[]) => {
+      calls.push([cmd, ...args]);
+      if (args[0] === "split") return args.includes("--split=below") ? { stdout: "", stderr: "Error: no room", code: 1 } : ok(JSON.stringify({ block_ids: ["block:w"] }));
+      return ok("{}");
+    };
+    await assert.rejects(openPanes("rex", exec, { REX_BLOCK: "block:pi" }, { workflow: ["a"], board: ["b"] }), /rex split \(swarm board\) failed: Error: no room/);
+    assert.deepEqual(calls.at(-1), ["rex", "block", "close", "block:w"]);
+  });
+
+  it("Herdr: anchors on the coordinator's terminal, splits right then down, and restores focus", async () => {
+    const calls: any[] = [];
+    let n = 0;
+    const exec = async (cmd: string, args: string[]) => {
+      const call = args[0] === "do" ? { cmd: args[1], ...JSON.parse(args[2]) } : { cmd: args[0] };
+      calls.push(call);
+      return ok(call.cmd === "pane.split" ? JSON.stringify({ pane: `p${++n}`, terminal: `t${n}` }) : "{}");
+    };
+    const panes = await openPanes("herdr", exec, { HC_TERMINAL_ID: "t10" }, { workflow: ["node", "v", "workflow", "s"], board: ["node", "v", "board", "s"] });
+    assert.deepEqual(panes, { host: "herdr", ids: ["p1", "p2"] });
+    assert.deepEqual(calls.slice(0, 4), [
+      { cmd: "status" },
+      { cmd: "pane.focus", terminal: "t10" },
+      { cmd: "pane.split", direction: "right", argv: ["node", "v", "workflow", "s"] },
+      { cmd: "pane.split", direction: "down", pane: "p1", argv: ["node", "v", "board", "s"] },
+    ]);
+    assert.deepEqual(calls.at(-1), { cmd: "pane.focus", terminal: "t10" });
+    calls.length = 0;
+    await closePanes(panes, exec);
+    assert.deepEqual(calls, [{ cmd: "pane.close", pane: "p1" }, { cmd: "pane.close", pane: "p2" }]);
+  });
+
+  it("Herdr: reports a closed window without changing anything", async () => {
+    const calls: string[] = [];
+    const exec = async (_cmd: string, args: string[]) => {
+      calls.push(args[0]);
+      return { stdout: "", stderr: "herdr-app: no Herdr window at /x.sock: Connection refused", code: 1 };
+    };
+    await assert.rejects(openPanes("herdr", exec, { HC_TERMINAL_ID: "t10" }, { workflow: ["a"], board: ["b"] }), /Herdr App window open\?\) failed: herdr-app: no Herdr window/);
+    assert.deepEqual(calls, ["status"]);
+  });
+});
+
+describe("viewer process", () => {
+  it("connects with the session file, draws the workflow, and exits when the server goes away", async () => {
+    const dir = tmp();
+    const coordinator = new FakeAgent();
+    const swarm = await Swarm.start({ goal: "viewer goal", cwd: dir, pi: { command: process.execPath, args: [join(HERE, "fake-pi.mjs")] }, coordinator });
+    await swarm.proposePlan({ workers: [{ name: "builder", role: "implements", brief: "b", handoff: ["coordinator"] }] });
+    const session = join(dir, "tui.json");
+    writeFileSync(session, JSON.stringify({ id: swarm.id, base: swarm.apiBase, token: swarm.uiToken }));
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, [join(HERE, "viewer.mjs"), "workflow", session], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, COLUMNS: "80", LINES: "30" } });
+    let output = "";
+    child.stdout.on("data", (c) => (output += c));
+    const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
+    try {
+      await until(() => output.includes("@builder") && output.includes("planned"), "workflow drawn");
+      assert.ok(!output.includes(swarm.uiToken));
+    } finally {
+      await swarm.stop(false);
+    }
+    assert.equal(await exited, 0);
+  });
+});
+
+describe("coordinator /swarm tui and plan approval over MCP", () => {
+  it("opens the panes beside the coordinator's block, keeps the token out of argv, and closes them on stop", async (t) => {
+    const cwd = tmp();
+    const calls: string[][] = [];
+    let n = 0;
+    const exec = async (cmd: string, args: string[]) => {
+      calls.push([cmd, ...args]);
+      return { stdout: args[0] === "split" ? JSON.stringify({ block_ids: [`block:v${++n}`] }) : "{}", stderr: "", code: 0 };
+    };
+    const coordinator = new Coordinator({ cwd, env: { REX_BLOCK: "block:cc" }, exec, execPath: "/opt/node/bin/node" });
+    t.after(() => coordinator.teardown(false));
+    assert.match((await coordinator.call("swarm_command", { args: "tui" })).text, /No swarm is running/);
+    assert.equal((await new Coordinator({ cwd, env: {} }).call("swarm_command", { args: "tui" })).isError, true);
+    await coordinator.call("swarm_command", { args: "watch the panes" });
+    const swarm = coordinator.swarm!;
+    assert.match((await coordinator.call("swarm_command", { args: "plan" })).text, /has not proposed a plan/);
+    const opened = await coordinator.call("swarm_command", { args: "tui" });
+    assert.match(opened.text, /Swarm panes open in Rex: workflow top right, board bottom right/);
+    const session = join(swarm.store.dir, "tui.json");
+    assert.deepEqual(JSON.parse(readFileSync(session, "utf8")), { id: swarm.id, base: swarm.apiBase, token: swarm.uiToken });
+    if (!IS_WINDOWS) assert.equal(statSync(session).mode & 0o777, 0o600);
+    assert.ok(calls[1].join(" ").endsWith(`-- /opt/node/bin/node ${join(HERE, "viewer.mjs")} workflow ${session}`));
+    assert.ok(!calls.flat().some((a) => a.includes(swarm.uiToken)));
+    assert.match((await coordinator.call("swarm_command", { args: "tui" })).text, /already open in Rex/);
+    calls.length = 0;
+    await coordinator.call("swarm_command", { args: "stop" });
+    assert.deepEqual(calls, [["rex", "block", "close", "block:v1"], ["rex", "block", "close", "block:v2"]]);
+  });
+
+  it("asks Claude Code for approval with an elicitation and reports a cancelled plan", async () => {
+    const child = spawn(process.execPath, [join(HERE, "mcp.ts")], { cwd: tmp(), env: { ...process.env, SWARM_ROLE: "", CLAUDE_PLUGIN_DATA: "" }, stdio: ["pipe", "pipe", "inherit"] });
+    let buffer = "";
+    child.stdout!.on("data", (c) => (buffer += c));
+    const messages = () => buffer.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const write = (m: object) => child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
+    try {
+      write({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: { elicitation: { form: {} } } } });
+      write({ id: 2, method: "tools/call", params: { name: "swarm_command", arguments: { args: "elicit a plan" } } });
+      await until(() => messages().some((m) => m.id === 2), "swarm started", 20_000);
+      write({ id: 3, method: "tools/call", params: { name: "swarm_plan", arguments: { workers: [{ name: "builder", brief: "build it" }] } } });
+      await until(() => messages().some((m) => m.method === "elicitation/create"), "elicitation request");
+      const request = messages().find((m) => m.method === "elicitation/create");
+      assert.equal(request.params.mode, "form");
+      assert.match(request.params.message, /Approve swarm plan r1\?[\s\S]*@builder/);
+      assert.deepEqual(request.params.requestedSchema.properties.decision.enum, ["approve", "edit", "feedback", "cancel"]);
+      write({ id: request.id, result: { action: "decline" } });
+      await until(() => messages().some((m) => m.id === 3), "swarm_plan result");
+      const result = messages().find((m) => m.id === 3).result;
+      assert.equal(result.isError, false);
+      assert.match(result.content[0].text, /cancelled the plan[\s\S]*No workers were started/);
+    } finally {
+      child.stdin!.end();
+      await new Promise((resolve) => child.once("exit", resolve));
+    }
   });
 });

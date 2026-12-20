@@ -165,6 +165,16 @@ export class SwarmStore {
     return readJsonl(this.transcriptFile(name));
   }
 
+  /** Persist the swarm plan atomically next to the roster. */
+  writePlan(plan: unknown): Promise<void> {
+    return this.mutex.run(() => {
+      const file = join(this.dir, "plan.json");
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(plan, null, 2) + "\n");
+      replaceFile(tmp, file);
+    });
+  }
+
   transcriptFile(name: string): string {
     return join(this.workersDir, `${name}.jsonl`);
   }
